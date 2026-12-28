@@ -1,0 +1,6 @@
+{
+  "name": "NexusChat",
+  "description": "Real-time team messaging workspace with interactive polls, organized folders, shared media galleries, and per-chat Local Read Receipts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
