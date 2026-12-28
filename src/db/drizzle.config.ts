@@ -13,6 +13,9 @@ if (!sqlDbName) throw new Error('SQL_DB_NAME must be set in environment variable
 if (!user) throw new Error('SQL_ADMIN_USER must be set in environment variables.');
 if (!password) throw new Error('SQL_ADMIN_PASSWORD must be set in environment variables.');
 
+const isLocalHost = sqlHost === 'localhost' || sqlHost === '127.0.0.1';
+const useSsl = process.env['SQL_SSL'] === 'true' ? true : process.env['SQL_SSL'] === 'false' ? false : !isLocalHost;
+
 export default defineConfig({
   schema: './src/db/schema.ts',
   out: './drizzle',
@@ -23,7 +26,7 @@ export default defineConfig({
     user,
     password,
     database: sqlDbName,
-    ssl: false,
+    ssl: useSsl ? { rejectUnauthorized: false } : false,
   },
   verbose: true,
 });
