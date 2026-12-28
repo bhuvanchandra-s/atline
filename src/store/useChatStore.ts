@@ -13,6 +13,7 @@ import type {
   MessageDTO,
   NotificationItemDTO,
   ProfileDTO,
+  PublicUserSearchDTO,
   ReadReceiptSummaryDTO,
   ThemeColorKey,
 } from '../shared/types.ts';
@@ -41,8 +42,6 @@ export interface SavedAccount {
   userId: string;
   authMode: 'new-user' | 'demo';
   startedConvIds: string[];
-  passcodeHash?: string;
-  passcodeSalt?: string;
   lastUsedAt: string;
 }
 
@@ -83,6 +82,7 @@ interface ChatStore {
   messageRequests: MessageRequestItem[];
 
   authMode: AuthMode;
+  authChecking: boolean;
   userStartedConvIds: string[];
   savedAccounts: SavedAccount[];
 
@@ -136,26 +136,32 @@ interface ChatStore {
     accountType: 'personal' | 'business';
     phoneNumber?: string;
     website?: string;
-    roleTitle: string;
+    bio?: string;
+    gender?: '' | 'male' | 'female' | 'other';
+    avatarUrl?: string;
+    roleTitle?: string;
     passcode?: string;
-  }) => Promise<void>;
+  }) => Promise<{ ok: boolean; error?: string }>;
   loginWithPasscode: (
     identifier: string,
     passcode: string,
   ) => Promise<{ ok: boolean; error?: string }>;
   requestLoginCode: (
     identifier: string,
-  ) => {
+  ) => Promise<{
     ok: boolean;
     error?: string;
     channel?: 'email' | 'phone';
     maskedTarget?: string;
     demoCode?: string;
-  };
+  }>;
   verifyLoginCode: (
     identifier: string,
     code: string,
   ) => Promise<{ ok: boolean; error?: string }>;
+  enterGoogleSession: (firebaseIdToken: string) => Promise<{ ok: boolean; error?: string }>;
+  restoreSession: () => Promise<void>;
+  searchUsers: (query: string) => Promise<PublicUserSearchDTO[]>;
   enterDemoWorkspace: () => void;
   signOut: () => void;
 
@@ -198,7 +204,19 @@ interface ChatStore {
     mode: ChatReadReceiptMode,
   ) => Promise<void>;
   setGlobalReadReceiptMode: (mode: DefaultReadReceiptMode) => Promise<void>;
-  updateProfile: (patch: { displayName?: string; roleTitle?: string; avatarColor?: string }) => Promise<void>;
+  updateProfile: (patch: {
+    displayName?: string;
+    handle?: string;
+    email?: string;
+    phoneNumber?: string | null;
+    bio?: string;
+    gender?: '' | 'male' | 'female' | 'other';
+    accountType?: 'personal' | 'business';
+    website?: string;
+    avatarUrl?: string | null;
+    roleTitle?: string;
+    avatarColor?: string;
+  }) => Promise<{ ok: boolean; error?: string; profile?: ProfileDTO }>;
   togglePinConversation: (conversationId: string, pinned: boolean) => Promise<void>;
   toggleMuteConversation: (conversationId: string, muted: boolean) => Promise<void>;
   toggleArchiveConversation: (conversationId: string, archived: boolean) => Promise<void>;
@@ -220,9 +238,10 @@ interface ChatStore {
   disconnectSocket: () => void;
 }
 
-// Singleton socket instance kept outside Zustand reactivity to avoid re-renders / dupes
+// Singleton socket + in-memory session token kept outside Zustand & NEVER persisted to localStorage
 let socketInstance: Socket | null = null;
-let socketBoundUserId: string | null = null;
+let socketBoundKey: string | null = null;
+let memorySessionToken: string | null = null;
 const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 const STORED_USER_KEY = 'nexuschat_active_user_id';
@@ -230,6 +249,14 @@ const AUTH_SESSION_KEY = 'atline_auth_session_v1';
 const SAVED_ACCOUNTS_KEY = 'atline_accounts_v1';
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+
+const SEED_DEMO_IDS = new Set([
+  'user-elena',
+  'user-marcus',
+  'user-priya',
+  'user-daniel',
+  'user-sofia',
+]);
 
 interface StoredAuthSession {
   mode: AuthMode;
@@ -242,10 +269,10 @@ function readAuthSession(): StoredAuthSession {
     const raw = window.localStorage.getItem(AUTH_SESSION_KEY);
     if (!raw) return { mode: 'login', startedConvIds: [] };
     const parsed = JSON.parse(raw) as Partial<StoredAuthSession>;
-    if (parsed.mode === 'new-user' || parsed.mode === 'demo') {
+    if (parsed.mode === 'demo' || parsed.mode === 'new-user') {
       return {
         mode: parsed.mode,
-        startedConvIds: Array.isArray(parsed.startedConvIds) ? parsed.startedConvIds : [],
+        startedConvIds: [],
         activeEmail: typeof parsed.activeEmail === 'string' ? parsed.activeEmail : undefined,
       };
     }
@@ -257,80 +284,13 @@ function readAuthSession(): StoredAuthSession {
 
 function saveAuthSession(session: StoredAuthSession) {
   try {
-    window.localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+    window.localStorage.setItem(
+      AUTH_SESSION_KEY,
+      JSON.stringify({ mode: session.mode, startedConvIds: [], activeEmail: session.activeEmail }),
+    );
   } catch {
     // ignore storage errors
   }
-}
-
-function normalizePhoneDigits(raw?: string): string {
-  return (raw ?? '').replace(/\D+/g, '');
-}
-
-function generateSalt(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function hashPasscode(passcode: string, salt: string): Promise<string> {
-  const data = new TextEncoder().encode(`${salt}:${passcode}`);
-  const buf = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function generateSixDigitCode(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(100000 + (arr[0] % 900000));
-}
-
-function maskEmail(email: string): string {
-  const [name, domain] = email.split('@');
-  if (!domain) return email;
-  const shown = name.slice(0, Math.min(2, name.length));
-  return `${shown}***@${domain}`;
-}
-
-function maskPhone(phone: string): string {
-  const digits = normalizePhoneDigits(phone);
-  if (digits.length < 4) return phone;
-  return `***-***-${digits.slice(-4)}`;
-}
-
-interface PendingOtpEntry {
-  accountId: string;
-  code: string;
-  channel: 'email' | 'phone';
-  expiresAt: number;
-  attempts: number;
-}
-
-const pendingLoginCodes = new Map<string, PendingOtpEntry>();
-
-function findSavedAccountByIdentifier(
-  accounts: SavedAccount[],
-  rawIdentifier: string,
-): SavedAccount | undefined {
-  const raw = rawIdentifier.trim();
-  if (!raw) return undefined;
-  const lower = raw.toLowerCase();
-  const cleanHandle = lower.replace(/^@/, '');
-  const digits = normalizePhoneDigits(raw);
-  return accounts.find((a) => {
-    if (a.email.toLowerCase() === lower) return true;
-    if (a.handle.toLowerCase() === cleanHandle) return true;
-    if (digits.length >= 7 && normalizePhoneDigits(a.phoneNumber) === digits) return true;
-    return false;
-  });
-}
-
-function detectCodeChannel(rawIdentifier: string): 'email' | 'phone' | null {
-  const raw = rawIdentifier.trim();
-  if (raw.includes('@') && raw.includes('.')) return 'email';
-  const digits = normalizePhoneDigits(raw);
-  if (digits.length >= 7 && !/[a-zA-Z]/.test(raw)) return 'phone';
-  return null;
 }
 
 function readSavedAccounts(): SavedAccount[] {
@@ -338,7 +298,22 @@ function readSavedAccounts(): SavedAccount[] {
     const raw = window.localStorage.getItem(SAVED_ACCOUNTS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SavedAccount[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    // Never keep legacy passcode hashes in localStorage
+    return (parsed as SavedAccount[]).map((a) => ({
+      id: a.id,
+      email: a.email,
+      handle: a.handle,
+      displayName: a.displayName,
+      accountType: a.accountType,
+      phoneNumber: a.phoneNumber,
+      website: a.website,
+      roleTitle: a.roleTitle,
+      userId: a.userId,
+      authMode: a.authMode,
+      startedConvIds: [],
+      lastUsedAt: a.lastUsedAt,
+    }));
   } catch {
     return [];
   }
@@ -352,10 +327,30 @@ function writeSavedAccounts(accounts: SavedAccount[]) {
   }
 }
 
+function rememberAccountHint(profile: ProfileDTO) {
+  const hint: SavedAccount = {
+    id: profile.id,
+    email: profile.email,
+    handle: profile.handle,
+    displayName: profile.displayName,
+    accountType: profile.accountType === 'business' ? 'business' : 'personal',
+    phoneNumber: profile.phoneNumber ?? undefined,
+    website: profile.website ?? undefined,
+    roleTitle: profile.roleTitle,
+    userId: profile.id,
+    authMode: 'new-user',
+    startedConvIds: [],
+    lastUsedAt: new Date().toISOString(),
+  };
+  const next = [hint, ...readSavedAccounts().filter((a) => a.id !== profile.id && a.handle !== profile.handle)].slice(0, 5);
+  writeSavedAccounts(next);
+  return next;
+}
+
 function readInitialUserId(): string {
   try {
     const saved = window.localStorage.getItem(STORED_USER_KEY);
-    if (saved && /^user-[a-z0-9-]+$/i.test(saved)) return saved;
+    if (saved && SEED_DEMO_IDS.has(saved)) return saved;
   } catch {
     // ignore storage errors
   }
@@ -368,16 +363,24 @@ async function apiFetch<T>(
   init: RequestInit = {},
 ): Promise<T> {
   const headers = new Headers(init.headers);
-  const idToken = await getOptionalIdToken();
-  if (idToken && userId.startsWith('firebase:')) {
-    headers.set('Authorization', `Bearer ${idToken}`);
+  if (memorySessionToken) {
+    headers.set('Authorization', `Bearer ${memorySessionToken}`);
   } else {
-    headers.set('x-nexus-user-id', userId);
+    const idToken = await getOptionalIdToken();
+    if (idToken && userId.startsWith('firebase:')) {
+      headers.set('Authorization', `Bearer ${idToken}`);
+    } else if (SEED_DEMO_IDS.has(userId) && readAuthSession().mode === 'demo') {
+      headers.set('x-nexus-user-id', userId);
+    }
   }
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(`${API_BASE_URL}${url}`, { ...init, headers });
+  const res = await fetch(`${API_BASE_URL}${url}`, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(json?.error || `Request failed (${res.status})`);
@@ -409,7 +412,9 @@ function mergeIncomingMessage(existing: MessageDTO[], incoming: MessageDTO): Mes
 
 export const useChatStore = create<ChatStore>((set, get) => {
   const connectSocket = (userId: string) => {
-    if (socketInstance && socketBoundUserId === userId) {
+    const isDemo = get().authMode === 'demo' && SEED_DEMO_IDS.has(userId);
+    const bindKey = isDemo ? `demo:${userId}` : `token:${memorySessionToken ?? userId}`;
+    if (socketInstance && socketBoundKey === bindKey) {
       return;
     }
     if (socketInstance) {
@@ -417,10 +422,11 @@ export const useChatStore = create<ChatStore>((set, get) => {
       socketInstance.disconnect();
       socketInstance = null;
     }
-    socketBoundUserId = userId;
+    socketBoundKey = bindKey;
 
     const socket = io(SOCKET_URL || undefined, {
-      auth: { userId },
+      auth: isDemo ? { userId } : { token: memorySessionToken ?? undefined },
+      withCredentials: true,
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
@@ -696,8 +702,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
     ],
     messageRequests: readAuthSession().mode === 'demo' ? INITIAL_REQUESTS : [],
 
-    authMode: readAuthSession().mode,
-    userStartedConvIds: readAuthSession().startedConvIds,
+    authMode: readAuthSession().mode === 'demo' ? 'demo' : 'login',
+    authChecking: true,
+    userStartedConvIds: [],
     savedAccounts: readSavedAccounts(),
 
     railTab: 'home',
@@ -761,230 +768,284 @@ export const useChatStore = create<ChatStore>((set, get) => {
       get().showToast(`Declined request from @${req.handle}`, 'info');
     },
     completeLoginAsNewUser: async (payload) => {
-      const cleanEmail = payload.email.trim().toLowerCase();
-      const cleanHandle = payload.handle.trim().toLowerCase().replace(/^@/, '');
-      const cleanPhone = payload.phoneNumber?.trim() || undefined;
-      const passcodeSalt = payload.passcode ? generateSalt() : undefined;
-      const passcodeHash =
-        payload.passcode && passcodeSalt
-          ? await hashPasscode(payload.passcode, passcodeSalt)
-          : undefined;
-      const nextSession: StoredAuthSession = {
-        mode: 'new-user',
-        startedConvIds: [],
-        activeEmail: cleanEmail,
-      };
-      saveAuthSession(nextSession);
-
-      const userId = get().me?.id ?? get().activeUserId;
-      const newAcc: SavedAccount = {
-        id: `acc-${Date.now()}`,
-        email: cleanEmail,
-        handle: cleanHandle,
-        displayName: payload.displayName,
-        accountType: payload.accountType,
-        phoneNumber: cleanPhone,
-        website: payload.website?.trim() || undefined,
-        roleTitle: payload.roleTitle,
-        userId,
-        authMode: 'new-user',
-        startedConvIds: [],
-        passcodeHash,
-        passcodeSalt,
-        lastUsedAt: new Date().toISOString(),
-      };
-      const nextAccounts = [
-        newAcc,
-        ...get().savedAccounts.filter(
-          (a) => a.email !== cleanEmail && a.handle !== cleanHandle,
-        ),
-      ].slice(0, 8);
-      writeSavedAccounts(nextAccounts);
-
-      set({
-        authMode: 'new-user',
-        userStartedConvIds: [],
-        savedAccounts: nextAccounts,
-        messageRequests: [],
-        activeConversationId: null,
-        chatDrawerOpen: false,
-        railTab: 'home',
-      });
-      await get().updateProfile({
-        displayName: payload.displayName,
-        roleTitle: payload.roleTitle,
-      });
-      get().showToast(`Welcome to Atline, ${payload.displayName}`, 'success');
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            email: payload.email.trim().toLowerCase(),
+            handle: payload.handle.trim().toLowerCase().replace(/^@+/, ''),
+            displayName: payload.displayName.trim(),
+            passcode: payload.passcode ?? '',
+            accountType: payload.accountType,
+            phoneNumber: payload.phoneNumber?.trim() || undefined,
+            website: payload.website?.trim() || undefined,
+            bio: payload.bio?.trim() || undefined,
+            gender: payload.gender ?? '',
+            avatarUrl: payload.avatarUrl || undefined,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: json?.error || 'Could not create account.' };
+        }
+        const { token, profile } = json as { token: string; profile: ProfileDTO };
+        memorySessionToken = token;
+        saveAuthSession({ mode: 'new-user', startedConvIds: [], activeEmail: profile.email });
+        const nextAccounts = rememberAccountHint(profile);
+        set({
+          authMode: 'new-user',
+          authChecking: false,
+          activeUserId: profile.id,
+          me: profile,
+          profiles: [profile],
+          conversations: [],
+          messagesByConv: {},
+          mediaByConv: {},
+          typingByConv: {},
+          notifications: [],
+          userStartedConvIds: [],
+          savedAccounts: nextAccounts,
+          messageRequests: [],
+          activeConversationId: null,
+          chatDrawerOpen: false,
+          railTab: 'home',
+        });
+        await get().bootstrap(profile.id);
+        get().showToast(`Welcome to Atline, @${profile.handle}`, 'success');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || 'Network error while creating account.' };
+      }
     },
     loginWithPasscode: async (identifier, passcode) => {
       const rawId = identifier.trim();
       if (!rawId) {
-        return { ok: false, error: 'Enter your @username, email, or phone number.' };
+        return { ok: false, error: 'Enter your @handle, email, or phone number.' };
       }
       if (!passcode.trim()) {
         return { ok: false, error: 'Enter your passcode.' };
       }
-      const matched = findSavedAccountByIdentifier(get().savedAccounts, rawId);
-      if (!matched) {
-        return {
-          ok: false,
-          error: 'No account found for that @username, email, or phone. Create a new account instead.',
-        };
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ identifier: rawId, passcode }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: json?.error || 'Incorrect credentials.' };
+        }
+        const { token, profile } = json as { token: string; profile: ProfileDTO };
+        memorySessionToken = token;
+        saveAuthSession({ mode: 'new-user', startedConvIds: [], activeEmail: profile.email });
+        const nextAccounts = rememberAccountHint(profile);
+        set({
+          authMode: 'new-user',
+          authChecking: false,
+          activeUserId: profile.id,
+          me: profile,
+          messagesByConv: {},
+          mediaByConv: {},
+          typingByConv: {},
+          notifications: [],
+          userStartedConvIds: [],
+          savedAccounts: nextAccounts,
+          messageRequests: [],
+          activeConversationId: null,
+          chatDrawerOpen: false,
+          railTab: 'home',
+        });
+        await get().bootstrap(profile.id);
+        get().showToast(`Welcome back, @${profile.handle}`, 'success');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || 'Could not reach server.' };
       }
-      if (!matched.passcodeHash || !matched.passcodeSalt) {
-        return {
-          ok: false,
-          error: 'This account does not have a passcode set yet. Sign in with Login code using your email or phone.',
-        };
-      }
-      const computed = await hashPasscode(passcode, matched.passcodeSalt);
-      if (computed !== matched.passcodeHash) {
-        return { ok: false, error: 'Incorrect passcode. Try again or use a Login code.' };
-      }
-
-      const refreshed: SavedAccount = {
-        ...matched,
-        lastUsedAt: new Date().toISOString(),
-      };
-      const nextAccounts = [
-        refreshed,
-        ...get().savedAccounts.filter((a) => a.id !== matched.id),
-      ];
-      writeSavedAccounts(nextAccounts);
-      saveAuthSession({
-        mode: 'new-user',
-        startedConvIds: matched.startedConvIds,
-        activeEmail: matched.email,
-      });
-      const firstId = matched.startedConvIds[0] ?? null;
-      set({
-        authMode: 'new-user',
-        userStartedConvIds: matched.startedConvIds,
-        savedAccounts: nextAccounts,
-        messageRequests: [],
-        activeConversationId: firstId,
-        chatDrawerOpen: Boolean(firstId),
-        railTab: 'home',
-      });
-      await get().updateProfile({
-        displayName: matched.displayName,
-        roleTitle: matched.roleTitle,
-      });
-      if (firstId) void get().selectConversation(firstId);
-      get().showToast(`Welcome back, ${matched.displayName}`, 'success');
-      return { ok: true };
     },
-    requestLoginCode: (identifier) => {
-      const rawId = identifier.trim();
-      const channel = detectCodeChannel(rawId);
-      if (!channel) {
+    requestLoginCode: async (identifier) => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/code/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ identifier: identifier.trim() }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: json?.error || 'Could not send login code.' };
+        }
         return {
-          ok: false,
-          error: 'Login codes require an email address or phone number. Use Passcode to log in with @username.',
+          ok: true,
+          channel: json.channel as 'email' | 'phone',
+          maskedTarget: json.maskedTarget as string,
+          demoCode: json.demoCode as string,
         };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || 'Could not reach server.' };
       }
-      const matched = findSavedAccountByIdentifier(get().savedAccounts, rawId);
-      if (!matched) {
-        return {
-          ok: false,
-          error: `No account found for that ${channel === 'email' ? 'email' : 'phone number'}. Create a new account first.`,
-        };
-      }
-      const code = generateSixDigitCode();
-      const key = matched.id;
-      pendingLoginCodes.set(key, {
-        accountId: matched.id,
-        code,
-        channel,
-        expiresAt: Date.now() + 5 * 60_000,
-        attempts: 0,
-      });
-      return {
-        ok: true,
-        channel,
-        maskedTarget:
-          channel === 'email' ? maskEmail(matched.email) : maskPhone(matched.phoneNumber ?? rawId),
-        demoCode: code,
-      };
     },
     verifyLoginCode: async (identifier, code) => {
-      const matched = findSavedAccountByIdentifier(get().savedAccounts, identifier);
-      if (!matched) {
-        return { ok: false, error: 'Account not found. Request a new code.' };
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/code/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ identifier: identifier.trim(), code: code.trim() }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: json?.error || 'Invalid login code.' };
+        }
+        const { token, profile } = json as { token: string; profile: ProfileDTO };
+        memorySessionToken = token;
+        saveAuthSession({ mode: 'new-user', startedConvIds: [], activeEmail: profile.email });
+        const nextAccounts = rememberAccountHint(profile);
+        set({
+          authMode: 'new-user',
+          authChecking: false,
+          activeUserId: profile.id,
+          me: profile,
+          messagesByConv: {},
+          mediaByConv: {},
+          typingByConv: {},
+          notifications: [],
+          userStartedConvIds: [],
+          savedAccounts: nextAccounts,
+          messageRequests: [],
+          activeConversationId: null,
+          chatDrawerOpen: false,
+          railTab: 'home',
+        });
+        await get().bootstrap(profile.id);
+        get().showToast(`Welcome back, @${profile.handle}`, 'success');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || 'Could not verify code.' };
       }
-      const entry = pendingLoginCodes.get(matched.id);
-      if (!entry) {
-        return { ok: false, error: 'Request a login code first.' };
+    },
+    enterGoogleSession: async (firebaseIdToken) => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/sync`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${firebaseIdToken}` },
+          credentials: 'include',
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, error: json?.error || 'Google sign-in failed.' };
+        }
+        const { token, profile } = json as { token: string; profile: ProfileDTO };
+        memorySessionToken = token;
+        saveAuthSession({ mode: 'new-user', startedConvIds: [], activeEmail: profile.email });
+        const nextAccounts = rememberAccountHint(profile);
+        set({
+          authMode: 'new-user',
+          authChecking: false,
+          activeUserId: profile.id,
+          me: profile,
+          messagesByConv: {},
+          mediaByConv: {},
+          typingByConv: {},
+          notifications: [],
+          savedAccounts: nextAccounts,
+          messageRequests: [],
+          activeConversationId: null,
+          chatDrawerOpen: false,
+          railTab: 'home',
+        });
+        await get().bootstrap(profile.id);
+        get().showToast(`Signed in as @${profile.handle}`, 'success');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || 'Could not complete Google sign-in.' };
       }
-      if (Date.now() > entry.expiresAt) {
-        pendingLoginCodes.delete(matched.id);
-        return { ok: false, error: 'That code expired. Request a new one.' };
+    },
+    restoreSession: async () => {
+      const saved = readAuthSession();
+      if (saved.mode === 'demo') {
+        set({ authMode: 'demo', authChecking: false });
+        await get().bootstrap(readInitialUserId());
+        return;
       }
-      entry.attempts += 1;
-      if (entry.attempts > 5) {
-        pendingLoginCodes.delete(matched.id);
-        return { ok: false, error: 'Too many incorrect attempts. Request a new code.' };
+      set({ authChecking: true });
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/me`, {
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          saveAuthSession({ mode: 'login', startedConvIds: [] });
+          set({ authMode: 'login', authChecking: false, bootstrapped: false });
+          return;
+        }
+        const data = (await res.json()) as { token?: string; profile: ProfileDTO };
+        if (data.token) memorySessionToken = data.token;
+        set({
+          authMode: 'new-user',
+          authChecking: false,
+          activeUserId: data.profile.id,
+          me: data.profile,
+          savedAccounts: rememberAccountHint(data.profile),
+          notifications: [],
+          messageRequests: [],
+        });
+        await get().bootstrap(data.profile.id);
+      } catch {
+        // Silently stay on login screen if backend is waking up or unreachable
+        set({ authMode: 'login', authChecking: false, bootstrapped: false });
       }
-      if (code.replace(/\s+/g, '') !== entry.code) {
-        return { ok: false, error: 'Incorrect login code. Please check and try again.' };
+    },
+    searchUsers: async (query) => {
+      try {
+        const res = await apiFetch<{ users: PublicUserSearchDTO[] }>(
+          get().activeUserId,
+          `/api/users/search?q=${encodeURIComponent(query)}`,
+        );
+        return res.users;
+      } catch {
+        return [];
       }
-      pendingLoginCodes.delete(matched.id);
-
-      const refreshed: SavedAccount = {
-        ...matched,
-        lastUsedAt: new Date().toISOString(),
-      };
-      const nextAccounts = [
-        refreshed,
-        ...get().savedAccounts.filter((a) => a.id !== matched.id),
-      ];
-      writeSavedAccounts(nextAccounts);
-      saveAuthSession({
-        mode: 'new-user',
-        startedConvIds: matched.startedConvIds,
-        activeEmail: matched.email,
-      });
-      const firstId = matched.startedConvIds[0] ?? null;
-      set({
-        authMode: 'new-user',
-        userStartedConvIds: matched.startedConvIds,
-        savedAccounts: nextAccounts,
-        messageRequests: [],
-        activeConversationId: firstId,
-        chatDrawerOpen: Boolean(firstId),
-        railTab: 'home',
-      });
-      await get().updateProfile({
-        displayName: matched.displayName,
-        roleTitle: matched.roleTitle,
-      });
-      if (firstId) void get().selectConversation(firstId);
-      get().showToast(`Welcome back, ${matched.displayName}`, 'success');
-      return { ok: true };
     },
     enterDemoWorkspace: () => {
-      const nextSession: StoredAuthSession = { mode: 'demo', startedConvIds: [] };
-      saveAuthSession(nextSession);
-      const convs = get().conversations;
-      const firstId =
-        convs.find((c) => c.id === 'conv-marketing-hub')?.id ??
-        convs.find((c) => !c.archived)?.id ??
-        convs[0]?.id ??
-        null;
+      memorySessionToken = null;
+      const demoId = readInitialUserId();
+      saveAuthSession({ mode: 'demo', startedConvIds: [] });
       set({
         authMode: 'demo',
+        authChecking: false,
+        activeUserId: demoId,
         userStartedConvIds: [],
         messageRequests: INITIAL_REQUESTS,
-        activeConversationId: firstId,
-        chatDrawerOpen: Boolean(firstId),
+        messagesByConv: {},
+        mediaByConv: {},
+        typingByConv: {},
+        activeConversationId: null,
+        chatDrawerOpen: true,
         railTab: 'home',
       });
-      if (firstId) void get().selectConversation(firstId);
+      void get().bootstrap(demoId);
     },
     signOut: () => {
+      void fetch(`${API_BASE_URL}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: memorySessionToken ? { Authorization: `Bearer ${memorySessionToken}` } : {},
+      }).catch(() => {});
+      memorySessionToken = null;
+      get().disconnectSocket();
       saveAuthSession({ mode: 'login', startedConvIds: [] });
       set({
         authMode: 'login',
+        authChecking: false,
+        bootstrapped: false,
+        me: null,
+        profiles: [],
+        conversations: [],
+        messagesByConv: {},
+        mediaByConv: {},
+        typingByConv: {},
         userStartedConvIds: [],
         activeConversationId: null,
         settingsOpen: false,
@@ -1018,16 +1079,17 @@ export const useChatStore = create<ChatStore>((set, get) => {
 
         const session = get();
         const isNewEmpty = session.authMode === 'new-user';
-        const preferred = isNewEmpty
-          ? session.userStartedConvIds[0] ?? null
-          : data.conversations.find((c) => c.id === session.activeConversationId && !c.archived)?.id ??
-            data.conversations.find((c) => c.id === 'conv-marketing-hub')?.id ??
-            data.conversations.find((c) => !c.archived)?.id ??
-            data.conversations[0]?.id ??
-            null;
+        const preferred =
+          data.conversations.find((c) => c.id === session.activeConversationId && !c.archived)?.id ??
+          (isNewEmpty
+            ? data.conversations.find((c) => !c.archived)?.id ?? null
+            : data.conversations.find((c) => c.id === 'conv-marketing-hub')?.id ??
+              data.conversations.find((c) => !c.archived)?.id ??
+              data.conversations[0]?.id ??
+              null);
 
         set({
-          activeUserId: targetUserId,
+          activeUserId: data.me.id,
           me: data.me,
           profiles: data.profiles,
           folders: data.folders,
@@ -1040,14 +1102,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
           bootstrapping: false,
         });
 
-        connectSocket(targetUserId);
+        connectSocket(data.me.id);
 
         if (preferred) {
           await get().selectConversation(preferred);
         }
       } catch (err) {
         set({ bootstrapping: false });
-        get().showToast((err as Error).message, 'error');
+        if (get().authMode !== 'login') {
+          get().showToast((err as Error).message, 'error');
+        }
       }
     },
 
@@ -1586,21 +1650,27 @@ export const useChatStore = create<ChatStore>((set, get) => {
 
     updateProfile: async (patch) => {
       try {
-        const res = await apiFetch<{
-          profile: { id: string; displayName: string; roleTitle: string; avatarColor: string };
-        }>(get().activeUserId, '/api/me/profile', {
-          method: 'PATCH',
-          body: JSON.stringify(patch),
-        });
+        const res = await apiFetch<{ profile: ProfileDTO }>(
+          get().activeUserId,
+          '/api/me/profile',
+          {
+            method: 'PATCH',
+            body: JSON.stringify(patch),
+          },
+        );
         set((s) => ({
-          me: s.me ? { ...s.me, ...res.profile } : s.me,
-          profiles: s.profiles.map((p) =>
-            p.id === res.profile.id ? { ...p, ...res.profile } : p,
-          ),
+          me: s.me ? { ...s.me, ...res.profile } : res.profile,
+          profiles: s.profiles.some((p) => p.id === res.profile.id)
+            ? s.profiles.map((p) => (p.id === res.profile.id ? { ...p, ...res.profile } : p))
+            : [...s.profiles, res.profile],
+          savedAccounts: s.authMode === 'new-user' ? rememberAccountHint(res.profile) : s.savedAccounts,
         }));
         get().showToast('Profile saved', 'success');
+        return { ok: true, profile: res.profile };
       } catch (err) {
-        get().showToast((err as Error).message, 'error');
+        const msg = (err as Error).message || 'Could not save profile.';
+        get().showToast(msg, 'error');
+        return { ok: false, error: msg };
       }
     },
 
@@ -1729,7 +1799,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         socketInstance.removeAllListeners();
         socketInstance.disconnect();
         socketInstance = null;
-        socketBoundUserId = null;
+        socketBoundKey = null;
       }
     },
   };

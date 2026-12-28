@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useChatStore } from '../store/useChatStore.ts';
+import { getProfileHandle } from '../lib/handles.ts';
 import { Avatar } from './Avatar.tsx';
 import { AtlineLogo } from './AtlineLogo.tsx';
 
@@ -33,23 +34,18 @@ export function NotionSidebar() {
   const messageRequests = useChatStore((s) => s.messageRequests);
   const mobileNavOpen = useChatStore((s) => s.mobileNavOpen);
   const setMobileNavOpen = useChatStore((s) => s.setMobileNavOpen);
-  const authMode = useChatStore((s) => s.authMode);
-  const userStartedConvIds = useChatStore((s) => s.userStartedConvIds);
   const signOut = useChatStore((s) => s.signOut);
 
   const visibleConvs = useMemo(() => {
     return conversations
-      .filter((c) => {
-        if (authMode === 'new-user' && !userStartedConvIds.includes(c.id)) return false;
-        return showArchived ? c.archived : !c.archived;
-      })
+      .filter((c) => (showArchived ? c.archived : !c.archived))
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
         const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
         return tb - ta;
       });
-  }, [conversations, showArchived, authMode, userStartedConvIds]);
+  }, [conversations, showArchived]);
 
   const navBtn = (active: boolean) =>
     `w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
@@ -243,6 +239,7 @@ export function NotionSidebar() {
                   <Avatar
                     name={c.name}
                     color={c.avatarColor}
+                    src={c.avatarUrl}
                     size="xs"
                     isGroup={c.type !== 'direct'}
                     status={peerOnline ? 'online' : 'offline'}
@@ -288,11 +285,13 @@ export function NotionSidebar() {
           className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] text-[#6B7280] hover:bg-[#EFEFEF] hover:text-[#111111] cursor-pointer"
         >
           {me ? (
-            <Avatar name={me.displayName} color={me.avatarColor} userId={me.id} size="xs" />
+            <Avatar name={me.displayName} color={me.avatarColor} src={me.avatarUrl} userId={me.id} size="xs" />
           ) : (
             <span className="h-5 w-5 rounded-full bg-[#E5E7EB]" />
           )}
-          <span className="truncate">@handle &amp; Profile</span>
+          <span className="truncate font-mono text-[12px]">
+            {me ? `@${getProfileHandle(me)}` : '@handle & Profile'}
+          </span>
         </button>
 
         <button

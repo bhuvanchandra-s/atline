@@ -19,10 +19,11 @@ import {
 } from './components/Modals.tsx';
 
 export default function App() {
-  const bootstrap = useChatStore((s) => s.bootstrap);
+  const restoreSession = useChatStore((s) => s.restoreSession);
   const disconnectSocket = useChatStore((s) => s.disconnectSocket);
   const bootstrapped = useChatStore((s) => s.bootstrapped);
   const authMode = useChatStore((s) => s.authMode);
+  const authChecking = useChatStore((s) => s.authChecking);
   const activeConversationId = useChatStore((s) => s.activeConversationId);
   const railTab = useChatStore((s) => s.railTab);
   const chatDrawerOpen = useChatStore((s) => s.chatDrawerOpen);
@@ -36,11 +37,11 @@ export default function App() {
   const highContrastBorders = usePreferencesStore((s) => s.highContrastBorders);
 
   useEffect(() => {
-    void bootstrap();
+    void restoreSession();
     return () => {
       disconnectSocket();
     };
-  }, [bootstrap, disconnectSocket]);
+  }, [restoreSession, disconnectSocket]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -55,6 +56,17 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [setSettingsOpen, setRailTab]);
+
+  if (authChecking) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-white text-[#111111]">
+        <div className="flex items-center gap-2.5 text-sm text-[#6B7280]">
+          <AtlineLogo className="h-7 w-7 animate-pulse" />
+          <span className="font-display font-semibold text-[#111111]">Loading Atline…</span>
+        </div>
+      </div>
+    );
+  }
 
   if (authMode === 'login') {
     return (

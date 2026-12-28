@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   AtSign,
@@ -23,10 +23,11 @@ import { useChatStore } from '../store/useChatStore.ts';
 import { usePreferencesStore } from '../store/usePreferencesStore.ts';
 import {
   BUSINESS_ACCOUNTS,
+  getProfileHandle,
   mergeDirectory,
-  toHandle,
   type HandleDirectoryEntry,
 } from '../lib/handles.ts';
+import type { PublicUserSearchDTO } from '../shared/types.ts';
 import { Avatar } from './Avatar.tsx';
 import { formatListTime } from '../lib/theme.ts';
 
@@ -84,7 +85,7 @@ function TopHeader({ title }: { title: string }) {
             onClick={() => setAuthModalOpen(true)}
             className="flex items-center gap-2 pl-1 pr-2.5 py-1 rounded-full hover:bg-[#F5F5F5] border border-[#EDEDED] transition-colors cursor-pointer"
           >
-            <Avatar name={me.displayName} color={me.avatarColor} userId={me.id} size="xs" />
+            <Avatar name={me.displayName} color={me.avatarColor} src={me.avatarUrl} userId={me.id} size="xs" />
             <span className="text-[12.5px] font-medium text-[#111111] hidden sm:inline">
               {me.displayName}
             </span>
@@ -110,7 +111,7 @@ export function HomeWorkspace() {
   const handleAcceptRequest = useChatStore((s) => s.acceptMessageRequest);
   const handleDeclineRequest = useChatStore((s) => s.declineMessageRequest);
   const authMode = useChatStore((s) => s.authMode);
-  const userStartedConvIds = useChatStore((s) => s.userStartedConvIds);
+  const searchUsers = useChatStore((s) => s.searchUsers);
   const setNewChatOpen = useChatStore((s) => s.setNewChatOpen);
 
   const userProfiles = usePreferencesStore((s) => s.userProfiles);
@@ -118,26 +119,50 @@ export function HomeWorkspace() {
   const [dirSearch, setDirSearch] = useState('');
   const [dirFilter, setDirFilter] = useState<'all' | 'people' | 'business'>('all');
   const [quickTab, setQuickTab] = useState<'pinned' | 'recent'>('pinned');
+  const [remoteResults, setRemoteResults] = useState<PublicUserSearchDTO[]>([]);
+  const [searchingUsers, setSearchingUsers] = useState(false);
 
-  const savedAccounts = useChatStore((s) => s.savedAccounts);
+  useEffect(() => {
+    if (authMode !== 'new-user') {
+      setRemoteResults([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setSearchingUsers(true);
+      void searchUsers(dirSearch.trim())
+        .then((users) => {
+          if (!cancelled) setRemoteResults(users);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingUsers(false);
+        });
+    }, dirSearch.trim() ? 200 : 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [authMode, dirSearch, searchUsers]);
+
   const directory = useMemo(() => {
     if (authMode === 'new-user') {
-      const otherSaved: HandleDirectoryEntry[] = savedAccounts
-        .filter((a) => a.email !== me?.email?.toLowerCase() && a.displayName !== me?.displayName)
-        .map((a) => ({
-          id: `saved-${a.id}`,
-          handle: a.handle,
-          displayName: a.displayName,
-          email: a.email,
-          avatarColor: '#111111',
-          roleTitle: a.accountType === 'business' ? 'Business Account' : 'Personal Account',
-          isBusiness: a.accountType === 'business',
+      const realEntries: (HandleDirectoryEntry & { avatarUrl?: string | null; matchedBy?: PublicUserSearchDTO['matchedBy'] })[] =
+        remoteResults.map((u) => ({
+          id: `real-${u.id}`,
+          handle: u.handle,
+          displayName: u.displayName,
+          email: '',
+          avatarColor: u.avatarColor || '#111111',
+          avatarUrl: u.avatarUrl,
+          roleTitle: u.accountType === 'business' ? 'Business Account' : 'Atline member',
+          isBusiness: u.accountType === 'business',
           verified: false,
-          website: a.website,
-          bio: userProfiles[a.userId]?.bio?.trim() || `Message @${a.handle} directly on Atline.`,
-          linkedUserId: a.userId,
+          website: u.website || undefined,
+          bio: u.bio?.trim() || `Message @${u.handle} directly on Atline.`,
+          linkedUserId: u.id,
+          matchedBy: u.matchedBy,
         }));
-      return [...BUSINESS_ACCOUNTS, ...otherSaved];
+      return [...realEntries, ...BUSINESS_ACCOUNTS];
     }
     return mergeDirectory(profiles).map((entry) => {
       if (!entry.linkedUserId) return entry;
@@ -148,13 +173,15 @@ export function HomeWorkspace() {
         bio: extra.bio?.trim() ? extra.bio.trim() : entry.bio,
       };
     });
-  }, [authMode, savedAccounts, me?.email, me?.displayName, profiles, userProfiles]);
+  }, [authMode, remoteResults, profiles, userProfiles]);
 
   const filteredDirectory = useMemo(() => {
     const q = dirSearch.trim().toLowerCase().replace(/^@/, '');
     return directory.filter((entry) => {
       if (dirFilter === 'people' && entry.isBusiness) return false;
       if (dirFilter === 'business' && !entry.isBusiness) return false;
+      // Real users returned by server search already match handle, name, email, or phone
+      if (authMode === 'new-user' && entry.id.startsWith('real-')) return true;
       if (!q) return true;
       return (
         entry.handle.toLowerCase().includes(q) ||
@@ -163,11 +190,14 @@ export function HomeWorkspace() {
         (entry.category ?? '').toLowerCase().includes(q)
       );
     });
-  }, [directory, dirSearch, dirFilter]);
+  }, [directory, dirSearch, dirFilter, authMode]);
 
   const openChatWithEntry = async (entry: HandleDirectoryEntry) => {
     const existing = conversations.find(
       (c) =>
+        (entry.linkedUserId &&
+          c.type === 'direct' &&
+          c.participants.some((p) => p.userId === entry.linkedUserId)) ||
         c.name.toLowerCase() === entry.displayName.toLowerCase() ||
         c.name.toLowerCase() === `@${entry.handle}`.toLowerCase(),
     );
@@ -227,7 +257,17 @@ export function HomeWorkspace() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredDirectory.map((entry) => {
+                const extraEntry = entry as HandleDirectoryEntry & {
+                  avatarUrl?: string | null;
+                  matchedBy?: PublicUserSearchDTO['matchedBy'];
+                };
                 const gender = entry.linkedUserId ? userProfiles[entry.linkedUserId]?.gender : undefined;
+                const matchHint =
+                  dirSearch.trim() && extraEntry.matchedBy === 'phone'
+                    ? 'Found by phone'
+                    : dirSearch.trim() && extraEntry.matchedBy === 'email'
+                      ? 'Found by email'
+                      : null;
                 return (
                   <div
                     key={entry.id}
@@ -239,6 +279,7 @@ export function HomeWorkspace() {
                           <Avatar
                             name={entry.displayName}
                             color={entry.avatarColor}
+                            src={extraEntry.avatarUrl}
                             userId={entry.linkedUserId}
                             size="md"
                           />
@@ -251,7 +292,7 @@ export function HomeWorkspace() {
                                 <BadgeCheck className="h-4 w-4 text-[#3B82F6] shrink-0" />
                               )}
                             </div>
-                            <div className="text-[12px] text-[#6B7280] font-mono">
+                            <div className="text-[12px] text-[#6B7280] font-mono truncate">
                               @{entry.handle}
                               {gender ? ` · ${gender.charAt(0).toUpperCase() + gender.slice(1)}` : ''}
                             </div>
@@ -270,7 +311,7 @@ export function HomeWorkspace() {
 
                     <div className="flex items-center justify-between pt-2 border-t border-[#F3F4F6]">
                       <span className="text-[11px] text-[#9CA3AF] truncate">
-                        {entry.category ?? entry.roleTitle}
+                        {matchHint ?? entry.category ?? entry.roleTitle}
                       </span>
                       <button
                         onClick={() => void openChatWithEntry(entry)}
@@ -286,9 +327,11 @@ export function HomeWorkspace() {
             {filteredDirectory.length === 0 && (
               <div className="rounded-2xl border border-dashed border-[#E5E7EB] bg-[#FAFAFA] py-10 px-6 text-center space-y-2.5">
                 <p className="text-[13px] text-[#6B7280]">
-                  {dirSearch.trim()
-                    ? `No match for "${dirSearch.trim()}" — start a direct chat anyway.`
-                    : 'No contacts yet. Search any @handle or start a new message.'}
+                  {searchingUsers
+                    ? 'Searching Atline directory…'
+                    : dirSearch.trim()
+                      ? `No match for "${dirSearch.trim()}" — ask your friend to sign up on Atline or check their @handle.`
+                      : 'No contacts yet. Search any @handle, name, email, or phone number.'}
                 </p>
                 <button
                   onClick={() => setNewChatOpen(true)}
@@ -405,7 +448,7 @@ export function HomeWorkspace() {
         <div className="flex-1 overflow-y-auto thin-scroll px-6 py-6">
           <div className="max-w-2xl mx-auto space-y-4">
             <p className="text-[12.5px] text-[#6B7280]">
-              People and businesses who message your <strong className="text-[#111111]">@{me ? toHandle(me.displayName) : 'handle'}</strong> land here first. Your phone number and read receipts stay private until you accept.
+              People and businesses who message your <strong className="text-[#111111]">@{me ? getProfileHandle(me) : 'handle'}</strong> land here first. Your phone number and read receipts stay private until you accept.
             </p>
 
             {requests.length === 0 ? (
@@ -464,15 +507,11 @@ export function HomeWorkspace() {
   }
 
   /* ───── HOME DASHBOARD (Empty New-User Home OR Active Quick Access) ───── */
-  const activeThreads = conversations.filter((c) => {
-    if (authMode === 'new-user' && !userStartedConvIds.includes(c.id)) return false;
-    return !c.archived;
-  });
+  const activeThreads = conversations.filter((c) => !c.archived);
   const pinnedThreads = activeThreads.filter((c) => c.pinned);
   const unpinnedThreads = activeThreads.filter((c) => !c.pinned);
 
-  const myExtra = me ? userProfiles[me.id] : undefined;
-  const hasPhotoOrBio = Boolean(myExtra?.photoDataUrl || myExtra?.bio?.trim());
+  const hasPhotoOrBio = Boolean(me?.avatarUrl || me?.bio?.trim());
   const recommendedPeople = directory.filter((e) => !e.isBusiness && e.linkedUserId !== me?.id).slice(0, 3);
 
   if (authMode === 'new-user' && activeThreads.length === 0) {
@@ -486,7 +525,7 @@ export function HomeWorkspace() {
             <div className="rounded-3xl border border-[#EAEAEA] bg-[#FAFAFA] p-7 sm:p-9 text-center space-y-3">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#EAEAEA] text-[11.5px] font-mono text-[#6B7280]">
                 <AtSign className="h-3 w-3 text-[#111111]" />
-                @{me ? toHandle(me.displayName) : 'you'}
+                @{me ? getProfileHandle(me) : 'you'}
               </div>
               <h2 className="font-display font-bold text-[22px] sm:text-[26px] tracking-tight text-[#111111]">
                 Your inbox is quiet
@@ -630,6 +669,7 @@ export function HomeWorkspace() {
                         <Avatar
                           name={person.displayName}
                           color={person.avatarColor}
+                          src={(person as HandleDirectoryEntry & { avatarUrl?: string | null }).avatarUrl}
                           userId={person.linkedUserId}
                           size="sm"
                         />
@@ -816,6 +856,7 @@ export function HomeWorkspace() {
                             <Avatar
                               name={c.name}
                               color={c.avatarColor}
+                              src={c.avatarUrl}
                               size="sm"
                               isGroup={c.type !== 'direct'}
                             />
@@ -893,7 +934,7 @@ export function HomeWorkspace() {
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <Avatar name={c.name} color={c.avatarColor} size="sm" isGroup={c.type !== 'direct'} />
+                        <Avatar name={c.name} color={c.avatarColor} src={c.avatarUrl} size="sm" isGroup={c.type !== 'direct'} />
                         <div className="min-w-0">
                           <div className="font-display font-semibold text-[13.5px] text-[#111111] truncate">
                             {c.name}

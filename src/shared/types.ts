@@ -19,14 +19,34 @@ export type ThemeColorKey = 'emerald' | 'ocean' | 'indigo' | 'amber' | 'rose';
 export interface ProfileDTO {
   id: string;
   email: string;
+  handle: string;
   displayName: string;
   roleTitle: string;
+  phoneNumber?: string | null;
+  gender?: string;
+  accountType?: 'personal' | 'business';
+  website?: string;
+  isSeededDemo?: boolean;
   avatarUrl: string | null;
   avatarColor: string;
   bio: string;
   defaultReadReceiptMode: DefaultReadReceiptMode;
   status: PresenceStatus;
   lastSeen: string | null; // null if masked by privacy policy
+}
+
+export interface PublicUserSearchDTO {
+  id: string;
+  handle: string;
+  displayName: string;
+  accountType: 'personal' | 'business';
+  bio: string;
+  gender: string;
+  website: string;
+  avatarUrl: string | null;
+  avatarColor: string;
+  status: PresenceStatus;
+  matchedBy?: 'handle' | 'name' | 'email' | 'phone';
 }
 
 export interface FolderDTO {
@@ -124,6 +144,7 @@ export interface MessageDTO {
 
 export interface ConversationParticipantDTO {
   userId: string;
+  handle: string;
   displayName: string;
   roleTitle: string;
   avatarColor: string;

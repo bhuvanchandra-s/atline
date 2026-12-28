@@ -241,27 +241,71 @@ export function NewChatModal() {
   const setOpen = useChatStore((s) => s.setNewChatOpen);
   const profiles = useChatStore((s) => s.profiles);
   const authMode = useChatStore((s) => s.authMode);
-  const savedAccounts = useChatStore((s) => s.savedAccounts);
+  const searchUsers = useChatStore((s) => s.searchUsers);
   const me = useChatStore((s) => s.me);
   const createConversation = useChatStore((s) => s.createConversation);
 
   const [name, setName] = useState('');
-  const [type, setType] = useState<'group' | 'channel' | 'direct'>('group');
-  const [folderKey, setFolderKey] = useState('Marketing');
+  const [peerQuery, setPeerQuery] = useState('');
+  const [type, setType] = useState<'group' | 'channel' | 'direct'>('direct');
+  const [folderKey, setFolderKey] = useState('Channels');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [remotePeers, setRemotePeers] = useState<
+    Array<{
+      id: string;
+      displayName: string;
+      handle: string;
+      roleTitle: string;
+      avatarColor: string;
+      avatarUrl?: string | null;
+    }>
+  >([]);
+  const [loadingPeers, setLoadingPeers] = useState(false);
+
+  useEffect(() => {
+    if (!open || authMode !== 'new-user') return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setLoadingPeers(true);
+      void searchUsers(peerQuery.trim())
+        .then((users) => {
+          if (!cancelled) {
+            setRemotePeers(
+              users.map((u) => ({
+                id: u.id,
+                displayName: u.displayName,
+                handle: u.handle,
+                roleTitle: `@${u.handle}`,
+                avatarColor: u.avatarColor || '#111111',
+                avatarUrl: u.avatarUrl,
+              })),
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingPeers(false);
+        });
+    }, peerQuery.trim() ? 200 : 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, authMode, peerQuery, searchUsers]);
 
   if (!open) return null;
   const peers =
     authMode === 'new-user'
-      ? savedAccounts
-          .filter((a) => a.email !== me?.email?.toLowerCase() && a.displayName !== me?.displayName)
-          .map((a) => ({
-            id: a.userId,
-            displayName: a.displayName,
-            roleTitle: `@${a.handle}`,
-            avatarColor: '#111111',
-          }))
-      : profiles.filter((p) => p.id !== me?.id);
+      ? remotePeers
+      : profiles
+          .filter((p) => p.id !== me?.id)
+          .map((p) => ({
+            id: p.id,
+            displayName: p.displayName,
+            handle: p.handle,
+            roleTitle: `@${p.handle}`,
+            avatarColor: p.avatarColor,
+            avatarUrl: p.avatarUrl,
+          }));
 
   const toggleMember = (id: string) => {
     if (type === 'direct') {
@@ -303,11 +347,12 @@ export function NewChatModal() {
               memberIds: selectedIds,
             });
             setName('');
+            setPeerQuery('');
             setSelectedIds([]);
           }}
         >
           <div className="grid grid-cols-3 gap-1 p-1 bg-[#F5F5F5] rounded-full">
-            {(['group', 'channel', 'direct'] as const).map((t) => (
+            {(['direct', 'group', 'channel'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -329,13 +374,13 @@ export function NewChatModal() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#6B7280] mb-1">
-                Name or @handle
+                {type === 'direct' ? 'Chat title' : 'Group / channel name'}
               </label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={type === 'channel' ? '#design-ops' : '@studio'}
+                placeholder={type === 'channel' ? '#design-ops' : '@handle'}
                 className="w-full h-9.5 px-3.5 rounded-xl bg-[#F5F5F5] border border-transparent focus:border-[#111111]/30 focus:bg-white text-sm text-[#111111] placeholder:text-[#9CA3AF] focus:outline-none"
               />
             </div>
@@ -361,35 +406,55 @@ export function NewChatModal() {
 
           <div>
             <label className="block text-xs font-medium text-[#6B7280] mb-1.5">
-              People
+              Find people
             </label>
+            {authMode === 'new-user' && (
+              <input
+                type="text"
+                value={peerQuery}
+                onChange={(e) => setPeerQuery(e.target.value)}
+                placeholder="Search by @handle, name, email, or phone…"
+                className="w-full h-9 px-3 mb-2 rounded-xl bg-[#F5F5F5] border border-transparent focus:border-[#111111]/30 focus:bg-white text-xs text-[#111111] placeholder:text-[#9CA3AF] focus:outline-none"
+              />
+            )}
             <div className="space-y-0.5 max-h-44 overflow-y-auto thin-scroll">
-              {peers.length === 0 ? (
+              {loadingPeers ? (
+                <div className="py-5 text-center text-[12px] text-[#9CA3AF]">
+                  Searching…
+                </div>
+              ) : peers.length === 0 ? (
                 <div className="py-5 text-center text-[12px] text-[#9CA3AF] rounded-xl bg-[#FAFAFA] border border-[#F0F0F0]">
-                  No contacts yet — type an @handle or name above to start chatting.
+                  No matching people found yet.
                 </div>
               ) : (
                 peers.map((p) => {
                   const selected = selectedIds.includes(p.id);
                   return (
                     <button
-                      key={`${p.id}-${p.roleTitle}`}
+                      key={p.id}
                       type="button"
                       onClick={() => toggleMember(p.id)}
                       className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${
                         selected ? 'bg-[#F3F4F6] text-[#111111]' : 'hover:bg-[#F8F8F8]'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5">
-                        <Avatar name={p.displayName} color={p.avatarColor} size="sm" />
-                        <div>
-                          <div className="text-xs font-medium text-[#111111]">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Avatar
+                          name={p.displayName}
+                          color={p.avatarColor}
+                          src={p.avatarUrl}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-[#111111] truncate">
                             {p.displayName}
                           </div>
-                          <div className="text-[11px] text-[#6B7280]">{p.roleTitle}</div>
+                          <div className="text-[11px] font-mono text-[#6B7280] truncate">
+                            {p.roleTitle}
+                          </div>
                         </div>
                       </div>
-                      {selected && <Check className="h-4 w-4 text-[#111111]" />}
+                      {selected && <Check className="h-4 w-4 text-[#111111] shrink-0" />}
                     </button>
                   );
                 })

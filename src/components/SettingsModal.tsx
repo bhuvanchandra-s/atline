@@ -38,6 +38,7 @@ import {
 } from '../store/usePreferencesStore.ts';
 import { Avatar } from './Avatar.tsx';
 import { formatFileSize, formatListTime } from '../lib/theme.ts';
+import { getProfileHandle, toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 
 const API_BASE =
@@ -186,7 +187,8 @@ export function SettingsModal() {
   const [tab, setTab] = useState<SettingsTab>('profile');
   const [search, setSearch] = useState('');
   const [nameDraft, setNameDraft] = useState('');
-  const [roleDraft, setRoleDraft] = useState('');
+  const [handleDraft, setHandleDraft] = useState('');
+  const [emailDraft, setEmailDraft] = useState('');
   const [colorDraft, setColorDraft] = useState('#2563EB');
   const [bioDraft, setBioDraft] = useState('');
   const [genderDraft, setGenderDraft] = useState<GenderOption>('');
@@ -201,15 +203,15 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (open && me) {
-      const extra = prefs.userProfiles[me.id] ?? {};
       setNameDraft(me.displayName);
-      setRoleDraft(me.roleTitle);
+      setHandleDraft(getProfileHandle(me));
+      setEmailDraft(me.email ?? '');
       setColorDraft(me.avatarColor);
-      setBioDraft(extra.bio ?? '');
-      setGenderDraft(extra.gender ?? '');
-      setPhotoDraft(extra.photoDataUrl);
+      setBioDraft(me.bio ?? '');
+      setGenderDraft((me.gender as GenderOption) ?? '');
+      setPhotoDraft(me.avatarUrl ?? undefined);
     }
-  }, [open, me, prefs.userProfiles]);
+  }, [open, me]);
 
   useEffect(() => {
     if (!open) return;
@@ -290,17 +292,28 @@ export function SettingsModal() {
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nameDraft.trim()) return;
+    const cleanHandle = toHandle(handleDraft);
+    if (cleanHandle.length < 3) {
+      showToast('Handle must be at least 3 letters or numbers.', 'error');
+      return;
+    }
     setSavingProfile(true);
-    await updateProfile({
+    const result = await updateProfile({
       displayName: nameDraft.trim(),
-      roleTitle: roleDraft.trim(),
-      avatarColor: colorDraft,
-    });
-    prefs.setUserProfileExtra(me.id, {
-      photoDataUrl: photoDraft,
+      handle: cleanHandle,
+      email: emailDraft.trim().toLowerCase(),
       bio: bioDraft.trim(),
       gender: genderDraft,
+      avatarUrl: photoDraft ?? null,
+      avatarColor: colorDraft,
     });
+    if (result.ok) {
+      prefs.setUserProfileExtra(me.id, {
+        photoDataUrl: photoDraft,
+        bio: bioDraft.trim(),
+        gender: genderDraft,
+      });
+    }
     setSavingProfile(false);
   };
 
@@ -311,8 +324,8 @@ export function SettingsModal() {
     try {
       const dataUrl = await resizeImageToAvatarDataUrl(file);
       setPhotoDraft(dataUrl);
+      await updateProfile({ avatarUrl: dataUrl });
       prefs.setUserProfileExtra(me.id, { photoDataUrl: dataUrl });
-      showToast('Profile photo updated', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not load image.', 'error');
     }
@@ -476,14 +489,14 @@ export function SettingsModal() {
     showToast('Local cache and display preferences reset', 'info');
   };
 
-  const savedExtra = prefs.userProfiles[me.id] ?? {};
   const profileDirty =
     nameDraft.trim() !== me.displayName ||
-    roleDraft.trim() !== me.roleTitle ||
+    toHandle(handleDraft) !== getProfileHandle(me) ||
+    emailDraft.trim().toLowerCase() !== (me.email ?? '').toLowerCase() ||
     colorDraft !== me.avatarColor ||
-    bioDraft.trim() !== (savedExtra.bio ?? '') ||
-    genderDraft !== (savedExtra.gender ?? '') ||
-    photoDraft !== savedExtra.photoDataUrl;
+    bioDraft.trim() !== (me.bio ?? '') ||
+    genderDraft !== ((me.gender as GenderOption) ?? '') ||
+    photoDraft !== (me.avatarUrl ?? undefined);
 
   return (
     <div
@@ -500,6 +513,7 @@ export function SettingsModal() {
               <Avatar
                 name={me.displayName}
                 color={me.avatarColor}
+                src={me.avatarUrl}
                 userId={me.id}
                 size="sm"
                 status="online"
@@ -510,7 +524,9 @@ export function SettingsModal() {
                 <div className="text-[13px] font-display font-semibold text-[#111111] truncate">
                   {me.displayName}
                 </div>
-                <div className="text-[11px] text-[#6B7280] truncate">Settings</div>
+                <div className="text-[11px] font-mono text-[#6B7280] truncate">
+                  @{getProfileHandle(me)}
+                </div>
               </div>
             </div>
 
@@ -644,8 +660,8 @@ export function SettingsModal() {
                               type="button"
                               onClick={() => {
                                 setPhotoDraft(undefined);
+                                void updateProfile({ avatarUrl: null });
                                 prefs.setUserProfileExtra(me.id, { photoDataUrl: undefined });
-                                showToast('Profile photo removed', 'info');
                               }}
                               className="px-3 py-1.5 rounded-full border border-[#EDEDED] hover:bg-rose-50 hover:text-rose-600 text-[12px] font-medium text-[#6B7280] cursor-pointer"
                             >
@@ -686,16 +702,31 @@ export function SettingsModal() {
                         />
                       </div>
                       <div>
-                        <label className="block text-[12px] font-medium text-[#6B7280] mb-1">Handle / Role</label>
-                        <input
-                          type="text"
-                          value={roleDraft}
-                          onChange={(e) => setRoleDraft(e.target.value)}
-                          maxLength={80}
-                          placeholder="@yourhandle"
-                          className="w-full h-9.5 px-3 rounded-xl bg-[#F3F4F6] border border-transparent focus:border-[#111111]/40 focus:bg-white text-[13.5px] text-[#111111] focus:outline-none"
-                        />
+                        <label className="block text-[12px] font-medium text-[#6B7280] mb-1">Public @handle</label>
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[#9CA3AF] text-[13px]">@</span>
+                          <input
+                            type="text"
+                            value={handleDraft}
+                            onChange={(e) => setHandleDraft(e.target.value.replace(/\s+/g, ''))}
+                            maxLength={32}
+                            placeholder="yourhandle"
+                            className="w-full h-9.5 pl-7 pr-3 rounded-xl bg-[#F3F4F6] border border-transparent focus:border-[#111111]/40 focus:bg-white text-[13.5px] font-mono text-[#111111] focus:outline-none"
+                          />
+                        </div>
                       </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[12px] font-medium text-[#6B7280] mb-1">Email address</label>
+                      <input
+                        type="email"
+                        value={emailDraft}
+                        onChange={(e) => setEmailDraft(e.target.value)}
+                        maxLength={160}
+                        placeholder="you@domain.com"
+                        className="w-full h-9.5 px-3 rounded-xl bg-[#F3F4F6] border border-transparent focus:border-[#111111]/40 focus:bg-white text-[13.5px] text-[#111111] focus:outline-none"
+                      />
                     </div>
 
                     <div>

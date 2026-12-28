@@ -105,25 +105,37 @@ export const INITIAL_REQUESTS: MessageRequestItem[] = [
 ];
 
 export function toHandle(name: string): string {
-  return name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '.')
-    .replace(/^\.+|\.+$/g, '') || 'member';
+  return (
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/[^a-z0-9._]+/g, '.')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^[._]+|[._]+$/g, '') || 'member'
+  );
+}
+
+export function getProfileHandle(profile: { handle?: string | null; displayName: string } | null | undefined): string {
+  if (!profile) return 'you';
+  return profile.handle && profile.handle.trim() ? profile.handle.trim().toLowerCase() : toHandle(profile.displayName);
 }
 
 export function mergeDirectory(profiles: ProfileDTO[]): HandleDirectoryEntry[] {
-  const people: HandleDirectoryEntry[] = profiles.map((p) => ({
-    id: `dir-${p.id}`,
-    handle: toHandle(p.displayName),
-    displayName: p.displayName,
-    email: p.email,
-    avatarColor: p.avatarColor,
-    roleTitle: p.roleTitle,
-    isBusiness: false,
-    verified: true,
-    bio: `${p.roleTitle} · Message directly via @${toHandle(p.displayName)} — no phone required to chat.`,
-    linkedUserId: p.id,
-  }));
+  const people: HandleDirectoryEntry[] = profiles.map((p) => {
+    const h = getProfileHandle(p);
+    return {
+      id: `dir-${p.id}`,
+      handle: h,
+      displayName: p.displayName,
+      email: p.email,
+      avatarColor: p.avatarColor,
+      roleTitle: p.roleTitle,
+      isBusiness: p.accountType === 'business',
+      verified: Boolean(p.isSeededDemo || p.accountType === 'business'),
+      bio: p.bio?.trim() || `${p.roleTitle} · Message directly via @${h} — no phone required to chat.`,
+      linkedUserId: p.id,
+    };
+  });
   return [...BUSINESS_ACCOUNTS, ...people];
 }

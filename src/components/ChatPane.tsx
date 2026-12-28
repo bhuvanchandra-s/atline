@@ -236,6 +236,12 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
   const visibleMessages = useMemo(() => page?.items ?? [], [page?.items]);
   const typingUsers = activeConversationId ? typingByConv[activeConversationId] ?? [] : [];
 
+  const peerParticipant =
+    conv && conv.type === 'direct'
+      ? conv.participants.find((p) => p.userId !== me?.id) ?? null
+      : null;
+  const peerHandle = peerParticipant?.handle || (conv ? toHandle(conv.name) : '');
+
   const isBusinessConv = conv
     ? BUSINESS_ACCOUNTS.some(
         (b) => b.displayName.toLowerCase() === conv.name.toLowerCase(),
@@ -450,11 +456,8 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
           <Avatar
             name={conv.name}
             color={conv.avatarColor}
-            userId={
-              conv.type === 'direct'
-                ? conv.participants.find((p) => p.userId !== me?.id)?.userId
-                : undefined
-            }
+            src={conv.avatarUrl}
+            userId={peerParticipant?.userId}
             size="sm"
             isGroup={conv.type !== 'direct'}
             status={conv.onlineCount > 0 ? 'online' : 'offline'}
@@ -471,7 +474,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
               )}
             </div>
             <div className="text-[11px] text-[#9CA3AF] font-mono truncate">
-              @{toHandle(conv.name)}
+              @{peerHandle}
             </div>
           </div>
         </div>
@@ -614,7 +617,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
 
           {!page?.loading && visibleMessages.length === 0 && (
             <div className="py-16 text-center text-[12.5px] text-[#9CA3AF]">
-              Say hi to @{toHandle(conv.name)} — chat by @handle, phone optional.
+              Say hi to @{peerHandle} — chat by @handle, phone optional.
             </div>
           )}
 
@@ -644,7 +647,13 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
                     } ${msg.optimistic ? 'opacity-70' : ''}`}
                   >
                     {!isMine && (
-                      <Avatar name={msg.senderName} color={msg.senderAvatarColor} userId={msg.senderId} size="xs" />
+                      <Avatar
+                        name={msg.senderName}
+                        color={msg.senderAvatarColor}
+                        src={conv.participants.find((p) => p.userId === msg.senderId)?.avatarUrl}
+                        userId={msg.senderId}
+                        size="xs"
+                      />
                     )}
 
                     <div
@@ -894,7 +903,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
                     </div>
 
                     {isMine && me && (
-                      <Avatar name={me.displayName} color={me.avatarColor} userId={me.id} size="xs" />
+                      <Avatar name={me.displayName} color={me.avatarColor} src={me.avatarUrl} userId={me.id} size="xs" />
                     )}
                   </div>
                 </div>
@@ -1002,7 +1011,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
                     void handleSend();
                   }
                 }}
-                placeholder={`Message @${toHandle(conv.name)}…`}
+                placeholder={`Message @${peerHandle}…`}
                 aria-label="Message input"
                 className="w-full text-[13px] text-[#111111] placeholder:text-[#9CA3AF] bg-transparent focus:outline-none py-0.5"
               />

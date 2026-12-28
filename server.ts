@@ -7,6 +7,19 @@ import { z } from 'zod';
 import { ensureSeeded } from './src/db/seed.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
+  createSession,
+  ensureAuthSchema,
+  getFullProfileById,
+  loginWithPasscodeServer,
+  registerAccount,
+  requestServerLoginCode,
+  resolveSessionUserId,
+  revokeSession,
+  searchRealUsers,
+  updateFullUserProfile,
+  verifyServerLoginCode,
+} from './src/server/authService.ts';
+import {
   castPollVote,
   createConversation,
   createMessage,
@@ -34,7 +47,6 @@ import {
   updateConversationAppearance,
   updateGlobalReadReceiptMode,
   updateParticipantSettings,
-  updateUserProfile,
 } from './src/server/chatService.ts';
 import { canShareActivitySignal } from './src/shared/types.ts';
 
@@ -45,6 +57,15 @@ const allowedOrigins = (process.env['ALLOWED_ORIGINS'] ?? '')
   .map((o) => o.trim())
   .filter(Boolean);
 
+const SEED_DEMO_IDS = new Set([
+  'user-elena',
+  'user-marcus',
+  'user-priya',
+  'user-daniel',
+  'user-sofia',
+]);
+const SESSION_COOKIE_NAME = 'atline_session';
+
 // Tracks live connected sockets per userId (handles multi-tab cleanly)
 const userSockets = new Map<string, Set<string>>();
 
@@ -52,15 +73,51 @@ function getOnlineUserIds(): Set<string> {
   return new Set(userSockets.keys());
 }
 
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function setSessionCookie(res: Response, token: string): void {
+  const base = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${30 * 24 * 60 * 60}`;
+  const attrs = isProduction ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${base}${attrs}`);
+}
+
+function clearSessionCookie(res: Response): void {
+  const base = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0`;
+  const attrs = isProduction ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${base}${attrs}`);
+}
+
+function isOriginAllowed(origin?: string): boolean {
+  if (!origin) return true;
+  if (allowedOrigins.length === 0) return !isProduction;
+  return allowedOrigins.includes(origin);
+}
+
 /**
- * Extracts active userId from Firebase Bearer token (when signed in via Google)
- * or from validated demo-workspace header `x-nexus-user-id`.
+ * Extracts active userId from:
+ * 1) Server-issued opaque Bearer session token (PostgreSQL `auth_sessions`)
+ * 2) Firebase ID Bearer token (when signed in via Google)
+ * 3) HttpOnly `atline_session` cookie (with Origin check on mutating requests)
+ * 4) `x-nexus-user-id` header ONLY for seeded demo workspace accounts
  */
 async function resolveRequestUserId(req: Request): Promise<string | null> {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
     if (token) {
+      const sessionUserId = await resolveSessionUserId(token).catch(() => null);
+      if (sessionUserId) return sessionUserId;
       try {
         const decoded = await adminAuth.verifyIdToken(token);
         const profile = await getOrCreateFirebaseProfile(
@@ -70,17 +127,34 @@ async function resolveRequestUserId(req: Request): Promise<string | null> {
         );
         return profile.id;
       } catch (err) {
-        console.error('Invalid Firebase ID token:', err);
+        console.error('Invalid Bearer token:', err);
         return null;
       }
     }
   }
 
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (isMutation && !isOriginAllowed(req.headers.origin)) {
+      return null;
+    }
+    const sessionUserId = await resolveSessionUserId(cookieToken).catch(() => null);
+    if (sessionUserId) return sessionUserId;
+  }
+
   const demoUserId = req.headers['x-nexus-user-id'];
-  if (typeof demoUserId === 'string' && /^user-[a-z0-9-]+$/i.test(demoUserId)) {
+  if (typeof demoUserId === 'string' && SEED_DEMO_IDS.has(demoUserId)) {
     return demoUserId;
   }
   return null;
+}
+
+function sendRouteError(res: Response, err: unknown): void {
+  const e = err as { status?: number; message?: string };
+  const status = typeof e?.status === 'number' && e.status >= 400 && e.status < 600 ? e.status : 500;
+  res.status(status).json({ error: e?.message || 'Unexpected server error' });
 }
 
 async function startServer() {
@@ -114,16 +188,21 @@ async function startServer() {
 
   app.use(express.json({ limit: '10mb' }));
 
-  // Ensure seeded lazily on first request rather than blocking boot
+  // Ensure seeded & multi-user auth columns exist lazily on first request
   const requireSeeded = async (_req: Request, res: Response, next: express.NextFunction) => {
     try {
       await ensureSeeded();
+      await ensureAuthSchema();
       next();
     } catch (err) {
-      console.error('Seed check error:', err);
+      console.error('Seed/schema check error:', err);
       res.status(503).json({ error: 'Workspace initializing. Please retry.' });
     }
   };
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   // Emit per-viewer hydrated message payload so sender-side privacy masking stays exact!
   const broadcastHydratedMessage = async (
@@ -191,18 +270,178 @@ async function startServer() {
   // REST API ROUTES
   // =========================================================================
 
-  // Profiles list (for instant demo User Switcher & workspace directory)
+  // Profiles list (seeded demo profiles only — prevents leaking real users' private emails)
   app.get('/api/profiles', requireSeeded, async (_req, res) => {
     try {
       const rows = await listProfiles();
       const onlineIds = getOnlineUserIds();
-      const profiles = rows.map((r) => ({
-        ...r,
-        status: onlineIds.has(r.id) ? ('online' as const) : r.status,
-      }));
-      res.json({ profiles });
+      const demoProfiles = rows
+        .filter((r) => SEED_DEMO_IDS.has(r.id))
+        .map((r) => ({
+          ...r,
+          status: onlineIds.has(r.id) ? ('online' as const) : r.status,
+        }));
+      res.json({ profiles: demoProfiles });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      sendRouteError(res, err);
+    }
+  });
+
+  // Register a real persistent PostgreSQL account
+  app.post('/api/auth/register', requireSeeded, async (req, res) => {
+    try {
+      const parsed = z
+        .object({
+          email: z.string().email().max(160),
+          handle: z.string().min(2).max(40),
+          displayName: z.string().min(1).max(60),
+          passcode: z.string().min(4).max(120),
+          accountType: z.enum(['personal', 'business']).default('personal'),
+          phoneNumber: z.string().max(30).optional(),
+          website: z.string().max(200).optional(),
+          bio: z.string().max(140).optional(),
+          gender: z.enum(['', 'male', 'female', 'other']).optional(),
+          avatarUrl: z.string().max(2_600_000).optional(),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Please fill in a valid email, @handle, and passcode (4+ chars).' });
+        return;
+      }
+      const { token, profile } = await registerAccount(parsed.data);
+      setSessionCookie(res, token);
+      res.status(201).json({ token, profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Log in with @handle, email, or phone + passcode
+  app.post('/api/auth/login', requireSeeded, async (req, res) => {
+    try {
+      const parsed = z
+        .object({
+          identifier: z.string().min(1).max(160),
+          passcode: z.string().min(1).max(120),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter your @handle, email, or phone and your passcode.' });
+        return;
+      }
+      const { token, profile } = await loginWithPasscodeServer(
+        parsed.data.identifier,
+        parsed.data.passcode,
+      );
+      setSessionCookie(res, token);
+      res.json({ token, profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Request a 6-digit login code for email or phone
+  app.post('/api/auth/code/request', requireSeeded, async (req, res) => {
+    try {
+      const parsed = z
+        .object({ identifier: z.string().min(1).max(160) })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter your email address or phone number.' });
+        return;
+      }
+      const result = await requestServerLoginCode(parsed.data.identifier);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Verify 6-digit login code and start a persistent session
+  app.post('/api/auth/code/verify', requireSeeded, async (req, res) => {
+    try {
+      const parsed = z
+        .object({
+          identifier: z.string().min(1).max(160),
+          code: z.string().min(4).max(12),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter the 6-digit login code.' });
+        return;
+      }
+      const { token, profile } = await verifyServerLoginCode(
+        parsed.data.identifier,
+        parsed.data.code,
+      );
+      setSessionCookie(res, token);
+      res.json({ token, profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Restore active session cleanly without triggering error toasts on Login page
+  app.get('/api/auth/me', requireSeeded, async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const bearer = authHeader?.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+      const cookies = parseCookies(req.headers.cookie);
+      const token = bearer || cookies[SESSION_COOKIE_NAME] || '';
+      if (!token) {
+        res.status(401).json({ error: 'Not signed in' });
+        return;
+      }
+      const userId = await resolveSessionUserId(token).catch(() => null);
+      if (!userId) {
+        res.status(401).json({ error: 'Session expired' });
+        return;
+      }
+      const profile = await getFullProfileById(userId, getOnlineUserIds());
+      if (!profile) {
+        res.status(401).json({ error: 'Account not found' });
+        return;
+      }
+      res.json({ token: bearer || undefined, profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Revoke session & clear HttpOnly cookie
+  app.post('/api/auth/logout', requireSeeded, async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        await revokeSession(authHeader.slice('Bearer '.length).trim());
+      }
+      const cookies = parseCookies(req.headers.cookie);
+      if (cookies[SESSION_COOKIE_NAME]) {
+        await revokeSession(cookies[SESSION_COOKIE_NAME]);
+      }
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Live PostgreSQL friend search by @handle, display name, email, or phone digits
+  // Never leaks another user's private email or raw phone number!
+  app.get('/api/users/search', requireSeeded, async (req, res) => {
+    try {
+      const userId = await resolveRequestUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const users = await searchRealUsers(userId, q, getOnlineUserIds());
+      res.json({ users });
+    } catch (err) {
+      sendRouteError(res, err);
     }
   });
 
@@ -221,7 +460,10 @@ async function startServer() {
         decoded.email ?? '',
         decoded.name ?? 'Team Member',
       );
-      res.json({ profile });
+      const fullProfile = await getFullProfileById(profile.id, getOnlineUserIds());
+      const sessionToken = await createSession(profile.id);
+      setSessionCookie(res, sessionToken);
+      res.json({ token: sessionToken, profile: fullProfile ?? profile });
     } catch (err) {
       console.error('Auth sync error:', err);
       res.status(401).json({ error: 'Invalid sign-in token' });
@@ -238,27 +480,46 @@ async function startServer() {
       }
       const search = typeof req.query.q === 'string' ? req.query.q : undefined;
       const onlineIds = getOnlineUserIds();
-      const [allProfiles, userFolders, convs, bookmarks, calls] = await Promise.all([
+      const [meFull, allProfiles, userFolders, convs, bookmarks, calls] = await Promise.all([
+        getFullProfileById(userId, onlineIds),
         listProfiles(),
         getUserFolders(userId),
         listConversationsForUser(userId, onlineIds, search),
         listBookmarksForUser(userId),
         listCallLogsForUser(userId),
       ]);
-      const me = allProfiles.find((p) => p.id === userId) ?? allProfiles[0];
+      const isDemo = SEED_DEMO_IDS.has(userId);
+      const me = meFull ?? allProfiles.find((p) => p.id === userId) ?? allProfiles[0];
+      const peerIdsInConvs = new Set<string>();
+      for (const c of convs) {
+        for (const p of c.participants) peerIdsInConvs.add(p.userId);
+      }
+
+      // Real users only see themselves (full) + conversation peers (without private email/phone)
+      // Demo users see seeded demo accounts
+      const visibleProfiles = allProfiles
+        .filter((p) =>
+          isDemo
+            ? SEED_DEMO_IDS.has(p.id)
+            : p.id === userId || (!SEED_DEMO_IDS.has(p.id) && peerIdsInConvs.has(p.id)),
+        )
+        .map((p) => ({
+          ...p,
+          email: p.id === userId || isDemo ? p.email : '',
+          phoneNumber: p.id === userId ? p.phoneNumber : null,
+          status: onlineIds.has(p.id) ? ('online' as const) : p.status,
+        }));
+
       res.json({
         me,
-        profiles: allProfiles.map((p) => ({
-          ...p,
-          status: onlineIds.has(p.id) ? ('online' as const) : p.status,
-        })),
+        profiles: visibleProfiles,
         folders: userFolders,
         conversations: convs,
         bookmarks,
         calls,
       });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      sendRouteError(res, err);
     }
   });
 
@@ -287,11 +548,11 @@ async function startServer() {
       }
       res.json({ mode: parsed.data.mode, affectedConversations: affectedConvIds.length });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      sendRouteError(res, err);
     }
   });
 
-  // Update user profile (display name, role/about, avatar color)
+  // Update user profile (all canonical fields stored in PostgreSQL)
   app.patch('/api/me/profile', requireSeeded, async (req, res) => {
     try {
       const userId = await resolveRequestUserId(req);
@@ -302,6 +563,14 @@ async function startServer() {
       const parsed = z
         .object({
           displayName: z.string().min(1).max(60).optional(),
+          handle: z.string().min(2).max(40).optional(),
+          email: z.string().email().max(160).optional(),
+          phoneNumber: z.string().max(30).nullable().optional(),
+          bio: z.string().max(140).optional(),
+          gender: z.enum(['', 'male', 'female', 'other']).optional(),
+          accountType: z.enum(['personal', 'business']).optional(),
+          website: z.string().max(200).optional(),
+          avatarUrl: z.string().max(2_600_000).nullable().optional(),
           roleTitle: z.string().max(80).optional(),
           avatarColor: z
             .string()
@@ -313,14 +582,19 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid profile details' });
         return;
       }
-      const updated = await updateUserProfile(userId, parsed.data);
+      const updated = await updateFullUserProfile(userId, parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'Profile not found' });
         return;
       }
+      // Refresh peer conversation headers/avatars live
+      const myConvs = await listConversationsForUser(userId, getOnlineUserIds());
+      for (const c of myConvs) {
+        void broadcastPrivacyRefresh(c.id).catch(() => {});
+      }
       res.json({ profile: updated });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      sendRouteError(res, err);
     }
   });
 
@@ -814,12 +1088,24 @@ async function startServer() {
   // =========================================================================
   // SOCKET.IO REAL-TIME ENGINE
   // =========================================================================
-  io.on('connection', (socket) => {
-    const rawUserId = socket.handshake.auth?.userId;
-    const userId =
-      typeof rawUserId === 'string' && /^user-[a-z0-9-]+$/i.test(rawUserId)
-        ? rawUserId
-        : null;
+  io.on('connection', async (socket) => {
+    let userId: string | null = null;
+    const rawToken = socket.handshake.auth?.token;
+    if (typeof rawToken === 'string' && rawToken.length >= 16) {
+      userId = await resolveSessionUserId(rawToken).catch(() => null);
+    }
+    if (!userId) {
+      const cookies = parseCookies(socket.handshake.headers.cookie);
+      if (cookies[SESSION_COOKIE_NAME]) {
+        userId = await resolveSessionUserId(cookies[SESSION_COOKIE_NAME]).catch(() => null);
+      }
+    }
+    if (!userId) {
+      const rawUserId = socket.handshake.auth?.userId;
+      if (typeof rawUserId === 'string' && SEED_DEMO_IDS.has(rawUserId)) {
+        userId = rawUserId;
+      }
+    }
 
     if (!userId) {
       socket.disconnect(true);
@@ -925,6 +1211,10 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  void ensureAuthSchema().catch((err) => {
+    console.warn('Initial auth schema check deferred:', (err as Error).message);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Atline server running on http://0.0.0.0:${PORT}`);

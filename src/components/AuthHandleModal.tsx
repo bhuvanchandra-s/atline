@@ -16,12 +16,9 @@ import {
   usePreferencesStore,
   type GenderOption,
 } from '../store/usePreferencesStore.ts';
-import { toHandle } from '../lib/handles.ts';
+import { getProfileHandle, toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import { AtlineLogo } from './AtlineLogo.tsx';
-
-const API_BASE =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
 const GENDER_OPTIONS: { value: GenderOption; label: string }[] = [
   { value: 'male', label: 'Male' },
@@ -34,36 +31,38 @@ export function AuthHandleModal() {
   const setOpen = useChatStore((s) => s.setAuthModalOpen);
   const me = useChatStore((s) => s.me);
   const updateProfile = useChatStore((s) => s.updateProfile);
+  const enterGoogleSession = useChatStore((s) => s.enterGoogleSession);
   const showToast = useChatStore((s) => s.showToast);
 
-  const userProfiles = usePreferencesStore((s) => s.userProfiles);
   const setUserProfileExtra = usePreferencesStore((s) => s.setUserProfileExtra);
 
   const [accountType, setAccountType] = useState<'personal' | 'business'>('personal');
   const [email, setEmail] = useState(me?.email ?? '');
-  const [handle, setHandle] = useState(me ? toHandle(me.displayName) : 'alex.m');
+  const [handle, setHandle] = useState(me ? getProfileHandle(me) : '');
   const [displayName, setDisplayName] = useState(me?.displayName ?? '');
-  const [website, setWebsite] = useState('');
-  const [phoneNumber, setPhoneNumber] = useState('');
-  const [bio, setBio] = useState('');
-  const [gender, setGender] = useState<GenderOption>('');
-  const [photoDraft, setPhotoDraft] = useState<string | undefined>(undefined);
+  const [website, setWebsite] = useState(me?.website ?? '');
+  const [phoneNumber, setPhoneNumber] = useState(me?.phoneNumber ?? '');
+  const [bio, setBio] = useState(me?.bio ?? '');
+  const [gender, setGender] = useState<GenderOption>((me?.gender as GenderOption) ?? '');
+  const [photoDraft, setPhotoDraft] = useState<string | undefined>(me?.avatarUrl ?? undefined);
+  const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open && me) {
-      const extra = userProfiles[me.id] ?? {};
-      setEmail(me.email);
-      setHandle(toHandle(me.displayName));
-      setDisplayName(me.displayName);
-      setPhoneNumber(extra.phoneNumber ?? '');
-      setBio(extra.bio ?? '');
-      setGender(extra.gender ?? '');
-      setPhotoDraft(extra.photoDataUrl);
-      setAccountType(me.roleTitle.toLowerCase().startsWith('business') ? 'business' : 'personal');
+      setError('');
+      setEmail(me.email ?? '');
+      setHandle(getProfileHandle(me));
+      setDisplayName(me.displayName ?? '');
+      setPhoneNumber(me.phoneNumber ?? '');
+      setBio(me.bio ?? '');
+      setGender((me.gender as GenderOption) ?? '');
+      setWebsite(me.website ?? '');
+      setPhotoDraft(me.avatarUrl ?? undefined);
+      setAccountType(me.accountType === 'business' ? 'business' : 'personal');
     }
-  }, [open, me, userProfiles]);
+  }, [open, me]);
 
   if (!open) return null;
 
@@ -81,42 +80,52 @@ export function AuthHandleModal() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = displayName.trim() || handle.trim() || 'Atline Member';
+    setError('');
+    const cleanHandle = toHandle(handle);
+    if (cleanHandle.length < 3) {
+      setError('Handle must be at least 3 letters or numbers.');
+      return;
+    }
+    const cleanName = displayName.trim() || cleanHandle;
     setSaving(true);
-    await updateProfile({
+    const result = await updateProfile({
       displayName: cleanName,
+      handle: cleanHandle,
+      email: email.trim().toLowerCase(),
+      phoneNumber: phoneNumber.trim() || null,
+      bio: bio.trim(),
+      gender: accountType === 'personal' ? gender : '',
+      accountType,
+      website: accountType === 'business' ? website.trim() : '',
+      avatarUrl: photoDraft ?? null,
       roleTitle:
         accountType === 'business'
-          ? `Business · ${website.trim() || `@${toHandle(handle)}`}`
-          : `@${toHandle(handle)}`,
+          ? `Business · ${website.trim() || `@${cleanHandle}`}`
+          : `@${cleanHandle}`,
     });
+    setSaving(false);
+    if (!result.ok) {
+      setError(result.error ?? 'Could not save profile.');
+      return;
+    }
     if (me) {
       setUserProfileExtra(me.id, {
         photoDataUrl: photoDraft,
         bio: bio.trim(),
-        gender,
+        gender: accountType === 'personal' ? gender : '',
         phoneNumber: phoneNumber.trim() || undefined,
       });
     }
-    setSaving(false);
     setOpen(false);
-    showToast(
-      `Profile updated as @${toHandle(handle)} (${accountType === 'business' ? 'Business Account' : 'Personal'})`,
-      'success',
-    );
+    showToast(`Profile updated as @${cleanHandle}`, 'success');
   };
 
   const handleGoogle = async () => {
     try {
       const cred = await signInWithGoogle();
       const token = await cred.user.getIdToken();
-      await fetch(`${API_BASE}/api/auth/sync`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      setEmail(cred.user.email ?? email);
-      showToast(`Signed in with Google (${cred.user.email})`, 'success');
-      setOpen(false);
+      const res = await enterGoogleSession(token);
+      if (res.ok) setOpen(false);
     } catch {
       showToast('Google sign-in popup was closed or unavailable.', 'info');
     }
@@ -353,10 +362,12 @@ export function AuthHandleModal() {
                 </div>
               )}
 
+              {error && <p className="text-[12px] text-rose-600">{error}</p>}
+
               <button
                 type="submit"
                 disabled={saving}
-                className="w-full h-10 rounded-full bg-[#111111] hover:bg-[#262626] text-white text-[13px] font-semibold cursor-pointer transition-colors"
+                className="w-full h-10 rounded-full bg-[#111111] hover:bg-[#262626] disabled:opacity-50 text-white text-[13px] font-semibold cursor-pointer transition-colors"
               >
                 {saving ? 'Saving…' : 'Save profile'}
               </button>

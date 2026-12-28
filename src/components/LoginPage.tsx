@@ -26,9 +26,6 @@ import { toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import { AtlineLogo } from './AtlineLogo.tsx';
 
-const API_BASE =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
-
 const GENDER_OPTIONS: { value: GenderOption; label: string }[] = [
   { value: 'male', label: 'Male' },
   { value: 'female', label: 'Female' },
@@ -45,6 +42,7 @@ export function LoginPage() {
   const loginWithPasscode = useChatStore((s) => s.loginWithPasscode);
   const requestLoginCode = useChatStore((s) => s.requestLoginCode);
   const verifyLoginCode = useChatStore((s) => s.verifyLoginCode);
+  const enterGoogleSession = useChatStore((s) => s.enterGoogleSession);
   const enterDemoWorkspace = useChatStore((s) => s.enterDemoWorkspace);
   const showToast = useChatStore((s) => s.showToast);
   const setUserProfileExtra = usePreferencesStore((s) => s.setUserProfileExtra);
@@ -122,24 +120,29 @@ export function LoginPage() {
     }
   };
 
-  const handleSendCode = () => {
+  const handleSendCode = async () => {
     setLoginError('');
-    const res = requestLoginCode(loginIdentifier);
-    if (!res.ok) {
-      setCodeSent(null);
-      setLoginError(res.error ?? 'Could not send login code.');
-      return;
+    setSubmitting(true);
+    try {
+      const res = await requestLoginCode(loginIdentifier);
+      if (!res.ok) {
+        setCodeSent(null);
+        setLoginError(res.error ?? 'Could not send login code.');
+        return;
+      }
+      setCodeSent({
+        channel: res.channel ?? 'email',
+        maskedTarget: res.maskedTarget ?? loginIdentifier.trim(),
+        demoCode: res.demoCode ?? '',
+      });
+      setOtpInput('');
+      showToast(
+        `Login code sent to your ${res.channel === 'phone' ? 'phone' : 'email'}`,
+        'success',
+      );
+    } finally {
+      setSubmitting(false);
     }
-    setCodeSent({
-      channel: res.channel ?? 'email',
-      maskedTarget: res.maskedTarget ?? loginIdentifier.trim(),
-      demoCode: res.demoCode ?? '',
-    });
-    setOtpInput('');
-    showToast(
-      `Login code sent to your ${res.channel === 'phone' ? 'phone' : 'email'}`,
-      'success',
-    );
   };
 
   const handleVerifyCode = async (e: React.FormEvent) => {
@@ -163,10 +166,16 @@ export function LoginPage() {
       setSignupError('Please enter your email address.');
       return;
     }
+    const cleanHandle = toHandle(handle || displayName || email.split('@')[0] || '');
+    if (cleanHandle.length < 3) {
+      setSignupError('Choose a @handle with at least 3 letters or numbers.');
+      return;
+    }
     if (signupPasscode.trim().length < 4) {
       setSignupError('Choose a passcode of at least 4 characters.');
       return;
     }
+    setHandle(cleanHandle);
     setSignupStep(2);
   };
 
@@ -180,21 +189,35 @@ export function LoginPage() {
     const cleanHandle = toHandle(handle || displayName || cleanEmail.split('@')[0] || 'member');
     const cleanName = displayName.trim() || cleanHandle;
     const cleanPhone = phoneNumber.trim();
+    setSignupError('');
     setSubmitting(true);
     try {
-      await completeLoginAsNewUser({
+      const result = await completeLoginAsNewUser({
         email: cleanEmail,
         handle: cleanHandle,
         displayName: cleanName,
         accountType,
         phoneNumber: cleanPhone || undefined,
         website: website.trim() || undefined,
+        bio: skipExtras ? '' : bio.trim(),
+        gender: skipExtras ? '' : accountType === 'personal' ? gender : '',
+        avatarUrl: skipExtras ? undefined : photoDraft,
         passcode: signupPasscode.trim(),
         roleTitle:
           accountType === 'business'
             ? `Business · ${website.trim() || `@${cleanHandle}`}`
             : `@${cleanHandle}`,
       });
+      if (!result.ok) {
+        setSignupError(result.error ?? 'Could not create account.');
+        if (
+          result.error?.toLowerCase().includes('email') ||
+          result.error?.toLowerCase().includes('handle')
+        ) {
+          setSignupStep(1);
+        }
+        return;
+      }
       const userId = useChatStore.getState().me?.id ?? me?.id;
       if (userId) {
         setUserProfileExtra(userId, {
@@ -213,21 +236,10 @@ export function LoginPage() {
     try {
       const cred = await signInWithGoogle();
       const token = await cred.user.getIdToken();
-      await fetch(`${API_BASE}/api/auth/sync`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const gEmail = cred.user.email ?? `${toHandle(cred.user.displayName || 'member')}@google.local`;
-      const gName = cred.user.displayName || gEmail.split('@')[0] || 'Atline Member';
-
-      await completeLoginAsNewUser({
-        email: gEmail,
-        handle: toHandle(gName),
-        displayName: gName,
-        accountType: 'personal',
-        roleTitle: `@${toHandle(gName)}`,
-      });
-      showToast(`Signed in as ${gEmail}`, 'success');
+      const res = await enterGoogleSession(token);
+      if (!res.ok) {
+        showToast(res.error ?? 'Google sign-in failed.', 'error');
+      }
     } catch {
       showToast('Google sign-in is unavailable here — use email, phone, or @handle above.', 'info');
     }
@@ -479,8 +491,9 @@ export function LoginPage() {
                       />
                       <button
                         type="button"
-                        onClick={handleSendCode}
-                        className="h-10 px-4 rounded-xl bg-[#F3F4F6] hover:bg-[#E5E7EB] text-[#111111] text-[12.5px] font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                        disabled={submitting}
+                        onClick={() => void handleSendCode()}
+                        className="h-10 px-4 rounded-xl bg-[#F3F4F6] hover:bg-[#E5E7EB] disabled:opacity-50 text-[#111111] text-[12.5px] font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                       >
                         {codeSent ? 'Resend' : 'Send code'}
                       </button>
@@ -531,10 +544,11 @@ export function LoginPage() {
                   ) : (
                     <button
                       type="button"
-                      onClick={handleSendCode}
-                      className="w-full h-10.5 rounded-full bg-[#111111] hover:bg-[#262626] text-white text-[13.5px] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      disabled={submitting}
+                      onClick={() => void handleSendCode()}
+                      className="w-full h-10.5 rounded-full bg-[#111111] hover:bg-[#262626] disabled:opacity-50 text-white text-[13.5px] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
                     >
-                      <span>Send login code</span>
+                      <span>{submitting ? 'Sending…' : 'Send login code'}</span>
                       <ArrowRight className="h-4 w-4" />
                     </button>
                   )}
@@ -829,6 +843,8 @@ export function LoginPage() {
                   </div>
                 </div>
               )}
+
+              {signupError && <p className="text-[12px] text-rose-600">{signupError}</p>}
 
               <button
                 type="button"

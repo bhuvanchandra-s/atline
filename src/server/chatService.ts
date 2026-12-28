@@ -67,8 +67,14 @@ export async function listProfiles(): Promise<ProfileDTO[]> {
       .select({
         id: profiles.id,
         email: profiles.email,
+        handle: profiles.handle,
         displayName: profiles.displayName,
         roleTitle: profiles.roleTitle,
+        phoneNumber: profiles.phoneNumber,
+        gender: profiles.gender,
+        accountType: profiles.accountType,
+        website: profiles.website,
+        isSeededDemo: profiles.isSeededDemo,
         avatarUrl: profiles.avatarUrl,
         avatarColor: profiles.avatarColor,
         bio: profiles.bio,
@@ -83,8 +89,21 @@ export async function listProfiles(): Promise<ProfileDTO[]> {
     return rows.map((r) => ({
       id: r.id,
       email: r.email,
+      handle:
+        r.handle ||
+        r.displayName
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._]+/g, '.')
+          .replace(/^[._]+|[._]+$/g, '') ||
+        'member',
       displayName: r.displayName,
       roleTitle: r.roleTitle,
+      phoneNumber: r.phoneNumber ?? null,
+      gender: r.gender ?? '',
+      accountType: r.accountType === 'business' ? 'business' : 'personal',
+      website: r.website ?? '',
+      isSeededDemo: r.isSeededDemo,
       avatarUrl: r.avatarUrl,
       avatarColor: r.avatarColor,
       bio: r.bio ?? '',
@@ -128,15 +147,33 @@ export async function getOrCreateFirebaseProfile(
 
     if (!profile) {
       const newId = `user-${crypto.randomUUID().slice(0, 8)}`;
+      const cleanName = sanitizePlainText(displayName || 'Atline Member', 80);
+      const baseHandle = (cleanName || email.split('@')[0] || 'member')
+        .toLowerCase()
+        .replace(/[^a-z0-9._]+/g, '.')
+        .replace(/\.{2,}/g, '.')
+        .replace(/^[._]+|[._]+$/g, '')
+        .slice(0, 24) || 'member';
+      const existingHandle = await db
+        .select({ id: profiles.id })
+        .from(profiles)
+        .where(eq(profiles.handle, baseHandle))
+        .limit(1);
+      const finalHandle =
+        existingHandle.length > 0 ? `${baseHandle}.${crypto.randomUUID().slice(0, 4)}` : baseHandle;
+
       const inserted = await db
         .insert(profiles)
         .values({
           id: newId,
           firebaseUid,
-          email: email || `${newId}@nexuschat.io`,
-          displayName: sanitizePlainText(displayName || 'Workspace Member', 80),
-          roleTitle: 'Workspace Member',
-          avatarColor: '#059669',
+          email: email || `${newId}@atline.local`,
+          handle: finalHandle,
+          displayName: cleanName,
+          roleTitle: `@${finalHandle}`,
+          accountType: 'personal',
+          isSeededDemo: false,
+          avatarColor: '#111111',
           defaultReadReceiptMode: 'ON',
         })
         .onConflictDoNothing()
@@ -161,22 +198,6 @@ export async function getOrCreateFirebaseProfile(
             })
             .onConflictDoNothing();
         }
-
-        // Enroll in public seeded conversations so they immediately see the workspace
-        const publicConvs = ['conv-marketing-hub', 'conv-announcements', 'conv-core-dev'];
-        for (const cid of publicConvs) {
-          await db
-            .insert(conversationParticipants)
-            .values({
-              conversationId: cid,
-              userId: profile.id,
-              role: 'member',
-              readReceiptMode: 'INHERIT',
-              pinned: cid === 'conv-marketing-hub',
-              lastReadAt: new Date(Date.now() - 60 * 60_000),
-            })
-            .onConflictDoNothing();
-        }
       } else {
         const refetched = await db
           .select()
@@ -193,11 +214,24 @@ export async function getOrCreateFirebaseProfile(
       .where(eq(userPresence.userId, profile.id))
       .limit(1);
 
+    const fallbackHandle =
+      profile.displayName
+        .toLowerCase()
+        .replace(/[^a-z0-9._]+/g, '.')
+        .replace(/^[._]+|[._]+$/g, '')
+        .slice(0, 32) || 'member';
+
     return {
       id: profile.id,
       email: profile.email,
+      handle: profile.handle || fallbackHandle,
       displayName: profile.displayName,
       roleTitle: profile.roleTitle,
+      phoneNumber: profile.phoneNumber ?? null,
+      gender: profile.gender ?? '',
+      accountType: profile.accountType === 'business' ? 'business' : 'personal',
+      website: profile.website ?? '',
+      isSeededDemo: profile.isSeededDemo,
       avatarUrl: profile.avatarUrl,
       avatarColor: profile.avatarColor,
       bio: profile.bio ?? '',
@@ -303,6 +337,7 @@ export async function getEffectiveModeMap(
       chatMode: ChatReadReceiptMode;
       globalMode: DefaultReadReceiptMode;
       effective: EffectiveReadReceiptMode;
+      handle: string;
       displayName: string;
       avatarColor: string;
       roleTitle: string;
@@ -321,6 +356,7 @@ export async function getEffectiveModeMap(
       role: conversationParticipants.role,
       lastReadAt: conversationParticipants.lastReadAt,
       globalMode: profiles.defaultReadReceiptMode,
+      handle: profiles.handle,
       displayName: profiles.displayName,
       avatarColor: profiles.avatarColor,
       roleTitle: profiles.roleTitle,
@@ -339,6 +375,14 @@ export async function getEffectiveModeMap(
       chatMode: r.chatMode,
       globalMode: r.globalMode,
       effective: resolveEffectiveReadReceiptMode(r.chatMode, r.globalMode),
+      handle:
+        r.handle ||
+        r.displayName
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._]+/g, '.')
+          .replace(/^[._]+|[._]+$/g, '') ||
+        'member',
       displayName: r.displayName,
       avatarColor: r.avatarColor,
       roleTitle: r.roleTitle,
@@ -475,11 +519,13 @@ export async function listConversationsForUser(
       const otherEntries = [...modeMap.entries()].filter(([uid]) => uid !== userId);
       let displayName = c.name;
       let displayAvatarColor = c.avatarColor;
+      let displayAvatarUrl = c.avatarUrl;
       let counterpartyEffectiveMode: EffectiveReadReceiptMode | null = null;
       if (c.type === 'direct' && otherEntries.length === 1) {
         const [, peer] = otherEntries[0];
         displayName = peer.displayName;
         displayAvatarColor = peer.avatarColor;
+        displayAvatarUrl = peer.avatarUrl;
         counterpartyEffectiveMode = peer.effective;
       }
 
@@ -565,6 +611,7 @@ export async function listConversationsForUser(
               : info.status;
           return {
             userId: uid,
+            handle: info.handle,
             displayName: info.displayName,
             roleTitle: info.roleTitle,
             avatarColor: info.avatarColor,
@@ -599,7 +646,7 @@ export async function listConversationsForUser(
         type: c.type,
         name: displayName,
         description: c.description ?? '',
-        avatarUrl: c.avatarUrl,
+        avatarUrl: displayAvatarUrl,
         avatarColor: displayAvatarColor,
         themeColor: (c.themeColor as ThemeColorKey) || 'emerald',
         quickEmoji: c.quickEmoji || '👍',
@@ -1424,9 +1471,34 @@ export async function createConversation(params: {
   try {
     const cleanName = sanitizePlainText(params.name, 80);
     if (!cleanName) throw new Error('Conversation name is required.');
+    const allMembers = [...new Set([params.creatorId, ...params.memberIds])];
+
+    // Reuse an existing 1-on-1 DM between the same two users instead of duplicating
+    if (params.type === 'direct' && allMembers.length === 2) {
+      const myConvs = await db
+        .select({ conversationId: conversationParticipants.conversationId })
+        .from(conversationParticipants)
+        .innerJoin(conversations, eq(conversations.id, conversationParticipants.conversationId))
+        .where(
+          and(
+            eq(conversationParticipants.userId, allMembers[0]),
+            eq(conversations.type, 'direct'),
+          ),
+        );
+      for (const row of myConvs) {
+        const members = await db
+          .select({ userId: conversationParticipants.userId })
+          .from(conversationParticipants)
+          .where(eq(conversationParticipants.conversationId, row.conversationId));
+        const ids = members.map((m) => m.userId);
+        if (ids.length === 2 && ids.includes(allMembers[0]) && ids.includes(allMembers[1])) {
+          return row.conversationId;
+        }
+      }
+    }
+
     const convId = `conv-${crypto.randomUUID().slice(0, 10)}`;
     const inviteCode = `NX-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
-    const allMembers = [...new Set([params.creatorId, ...params.memberIds])];
 
     await db.insert(conversations).values({
       id: convId,

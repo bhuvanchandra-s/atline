@@ -56,10 +56,17 @@ export const profiles = pgTable(
     id: text('id').primaryKey(), // stable UUID or slug for seeded demo users
     firebaseUid: text('firebase_uid').unique(),
     email: text('email').notNull().unique(),
+    handle: text('handle').unique(),
     displayName: text('display_name').notNull(),
-    roleTitle: text('role_title').notNull().default('Team Member'),
+    roleTitle: text('role_title').notNull().default('Member'),
+    phoneNumber: text('phone_number'),
+    gender: text('gender').default(''),
+    accountType: text('account_type').notNull().default('personal'),
+    website: text('website').default(''),
+    passcodeHash: text('passcode_hash'),
+    isSeededDemo: boolean('is_seeded_demo').notNull().default(false),
     avatarUrl: text('avatar_url'),
-    avatarColor: text('avatar_color').notNull().default('#059669'),
+    avatarColor: text('avatar_color').notNull().default('#111111'),
     bio: text('bio').default(''),
     defaultReadReceiptMode: defaultReadReceiptModeEnum(
       'default_read_receipt_mode',
@@ -70,8 +77,23 @@ export const profiles = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (t) => [index('profiles_email_idx').on(t.email)],
+  (t) => [
+    index('profiles_email_idx').on(t.email),
+    index('profiles_handle_idx').on(t.handle),
+  ],
 );
+
+// 1b. Auth Sessions (opaque SHA-256-hashed bearer tokens persisted in Postgres)
+export const authSessions = pgTable('auth_sessions', {
+  tokenHash: text('token_hash').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
 
 // 2. Workspaces
 export const workspaces = pgTable('workspaces', {
