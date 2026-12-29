@@ -9,6 +9,7 @@ import { SecondaryViews } from './components/SecondaryViews.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { AuthHandleModal } from './components/AuthHandleModal.tsx';
 import { LoginPage } from './components/LoginPage.tsx';
+import { ProfileViewModal } from './components/ProfileViewModal.tsx';
 import { AtlineLogo } from './components/AtlineLogo.tsx';
 import {
   ActiveCallModal,
@@ -152,6 +153,7 @@ export default function App() {
 
       <SettingsModal />
       <AuthHandleModal />
+      <ProfileViewModal />
       <CreatePollModal />
       <InviteModal />
       <NewChatModal />

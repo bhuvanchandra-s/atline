@@ -40,9 +40,11 @@ import {
   getDateKey,
 } from '../lib/theme.ts';
 import { BUSINESS_ACCOUNTS, toHandle } from '../lib/handles.ts';
+import { isStickerMessage } from '../lib/stickers.ts';
 import { Avatar } from './Avatar.tsx';
 import { TickIcon } from './TickIcon.tsx';
 import { PollCard } from './PollCard.tsx';
+import { StickerEmojiPicker } from './StickerEmojiPicker.tsx';
 import { isSafeHttpUrl } from '../shared/types.ts';
 
 function renderSafeMessageText(text: string, blueBubble: boolean) {
@@ -206,6 +208,10 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
   const startCall = useChatStore((s) => s.startCall);
   const emitTyping = useChatStore((s) => s.emitTyping);
   const showToast = useChatStore((s) => s.showToast);
+  const stickers = useChatStore((s) => s.stickers);
+  const saveSticker = useChatStore((s) => s.saveSticker);
+  const deleteSticker = useChatStore((s) => s.deleteSticker);
+  const setViewingProfileUserId = useChatStore((s) => s.setViewingProfileUserId);
 
   const wallpaperId = usePreferencesStore((s) => s.wallpaperId);
   const fontSize = usePreferencesStore((s) => s.fontSize);
@@ -453,30 +459,45 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
               <Menu className="h-4 w-4" />
             </button>
           )}
-          <Avatar
-            name={conv.name}
-            color={conv.avatarColor}
-            src={conv.avatarUrl}
-            userId={peerParticipant?.userId}
-            size="sm"
-            isGroup={conv.type !== 'direct'}
-            status={conv.onlineCount > 0 ? 'online' : 'offline'}
-            showPresence={conv.onlineCount > 0}
-          />
-          <div className="min-w-0">
-            <div className="flex items-center gap-1">
-              <span className="font-display font-semibold text-[14px] text-[#111111] truncate">
-                {conv.name}
-              </span>
-              {isBusinessConv && <BadgeCheck className="h-3.5 w-3.5 text-[#3B82F6] shrink-0" />}
-              {conv.receiptsSuppressedInList && (
-                <EyeOff className="h-3 w-3 text-[#9CA3AF] shrink-0" />
-              )}
+          <button
+            type="button"
+            onClick={() => {
+              if (peerParticipant) setViewingProfileUserId(peerParticipant.userId);
+            }}
+            title={peerParticipant ? `View @${peerHandle}'s profile` : conv.name}
+            className={`flex items-center gap-2.5 min-w-0 text-left rounded-xl pr-2 py-0.5 transition-colors ${
+              peerParticipant ? 'hover:bg-[#F5F5F5] cursor-pointer' : 'cursor-default'
+            }`}
+          >
+            <Avatar
+              name={conv.name}
+              color={conv.avatarColor}
+              src={conv.avatarUrl}
+              userId={peerParticipant?.userId}
+              size="sm"
+              isGroup={conv.type !== 'direct'}
+              status={conv.onlineCount > 0 ? 'online' : 'offline'}
+              showPresence={conv.onlineCount > 0}
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1">
+                <span className="font-display font-semibold text-[14px] text-[#111111] truncate">
+                  {conv.name}
+                </span>
+                {isBusinessConv && <BadgeCheck className="h-3.5 w-3.5 text-[#3B82F6] shrink-0" />}
+                {conv.receiptsSuppressedInList && (
+                  <EyeOff
+                    className="h-3 w-3 text-[#9CA3AF] shrink-0"
+                    aria-label="Read receipts are private in this chat"
+                  />
+                )}
+              </div>
+              <div className="text-[11px] text-[#9CA3AF] font-mono truncate">
+                @{peerHandle}
+                {peerParticipant ? ' · View profile' : ''}
+              </div>
             </div>
-            <div className="text-[11px] text-[#9CA3AF] font-mono truncate">
-              @{peerHandle}
-            </div>
-          </div>
+          </button>
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0" ref={menuRef}>
@@ -741,6 +762,31 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
                           poll={msg.poll!}
                           onVote={(pollId, optionId) => void votePoll(pollId, optionId)}
                         />
+                      ) : isStickerMessage(msg) && !msg.deletedAt && msg.attachments[0] ? (
+                        <div className="group/stk relative">
+                          <img
+                            src={msg.attachments[0].url}
+                            alt={msg.content || 'Sticker'}
+                            className="h-36 w-36 object-contain select-none drop-shadow-xs transition-transform hover:scale-105"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void saveSticker({
+                                label: (msg.content || 'Sticker')
+                                  .replace(/^\[sticker:|\]$/g, '')
+                                  .slice(0, 32) || 'Sticker',
+                                packId: 'saved',
+                                imageUrl: msg.attachments[0].url,
+                              })
+                            }
+                            title="Save sticker"
+                            className="opacity-0 group-hover/stk:opacity-100 absolute -bottom-1 right-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-[#E5E7EB] shadow-sm text-[10.5px] font-medium text-[#111111] hover:bg-[#F5F5F5] cursor-pointer transition-opacity"
+                          >
+                            <Bookmark className="h-2.5 w-2.5" />
+                            <span>Save</span>
+                          </button>
+                        </div>
                       ) : (
                         <div
                           className={`rounded-2xl px-3.5 py-2.5 ${
@@ -933,20 +979,29 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
       <footer className="bg-white border-t border-[#EDEDED] px-4 py-3 shrink-0 relative z-20">
         <div className={`${docked ? '' : 'max-w-3xl mx-auto'} relative`}>
           {composerEmojiOpen && (
-            <div className="absolute bottom-full left-0 mb-2 bg-white border border-[#EAEAEA] rounded-2xl shadow-lg p-1.5 flex items-center gap-0.5 z-30">
-              {QUICK_EMOJIS.map((em) => (
-                <button
-                  key={em}
-                  onClick={() => {
-                    setDraft((d) => d + em);
-                    setComposerEmojiOpen(false);
-                  }}
-                  className="h-7.5 w-7.5 rounded-full hover:bg-[#F3F4F6] text-base cursor-pointer"
-                >
-                  {em}
-                </button>
-              ))}
-            </div>
+            <StickerEmojiPicker
+              savedStickers={stickers}
+              onPickEmoji={(em) => setDraft((d) => d + em)}
+              onSendSticker={(stk) => {
+                void sendMessage(conv.id, {
+                  content: `[sticker:${stk.label}]`,
+                  type: 'image',
+                  attachments: [
+                    {
+                      url: stk.imageUrl,
+                      fileName: `sticker-${stk.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`,
+                      mimeType: stk.imageUrl.startsWith('data:image/svg+xml')
+                        ? 'image/svg+xml'
+                        : 'image/png',
+                      size: stk.imageUrl.length,
+                    },
+                  ],
+                });
+              }}
+              onSaveSticker={saveSticker}
+              onDeleteSticker={deleteSticker}
+              onClose={() => setComposerEmojiOpen(false)}
+            />
           )}
 
           {replyingTo && (

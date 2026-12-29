@@ -95,6 +95,25 @@ export const authSessions = pgTable('auth_sessions', {
     .defaultNow(),
 });
 
+// 1c. User Stickers (saved & custom created WhatsApp-style stickers per user)
+export const userStickers = pgTable(
+  'user_stickers',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    label: text('label').notNull().default('Sticker'),
+    packId: text('pack_id').notNull().default('custom'),
+    imageUrl: text('image_url').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index('user_stickers_user_idx').on(t.userId, t.createdAt)],
+);
+
+
 // 2. Workspaces
 export const workspaces = pgTable('workspaces', {
   id: text('id').primaryKey(),

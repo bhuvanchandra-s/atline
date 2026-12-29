@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -24,7 +24,12 @@ import {
 } from '../store/usePreferencesStore.ts';
 import { toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
+import type { OAuthProviderId } from '../shared/types.ts';
 import { AtlineLogo } from './AtlineLogo.tsx';
+import { HandleAvailabilityHint } from './HandleAvailabilityHint.tsx';
+
+const OAUTH_API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
 const GENDER_OPTIONS: { value: GenderOption; label: string }[] = [
   { value: 'male', label: 'Male' },
@@ -44,6 +49,7 @@ export function LoginPage() {
   const verifyLoginCode = useChatStore((s) => s.verifyLoginCode);
   const enterGoogleSession = useChatStore((s) => s.enterGoogleSession);
   const enterDemoWorkspace = useChatStore((s) => s.enterDemoWorkspace);
+  const restoreSession = useChatStore((s) => s.restoreSession);
   const showToast = useChatStore((s) => s.showToast);
   const setUserProfileExtra = usePreferencesStore((s) => s.setUserProfileExtra);
 
@@ -77,7 +83,10 @@ export function LoginPage() {
   const [photoDraft, setPhotoDraft] = useState<string | undefined>(undefined);
   const [signupError, setSignupError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [oauthConnecting, setOauthConnecting] = useState<OAuthProviderId | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
   const recentAccount = savedAccounts[0] ?? null;
 
@@ -229,6 +238,73 @@ export function LoginPage() {
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const stopOAuthPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      // Strictly validate exact same origin and active popup source
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopOAuthPolling();
+        popupRef.current = null;
+        setOauthConnecting(null);
+        void restoreSession();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopOAuthPolling();
+        popupRef.current = null;
+        setOauthConnecting(null);
+        showToast(event.data?.error || 'Social sign-in failed.', 'error');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      stopOAuthPolling();
+    };
+  }, [restoreSession, showToast]);
+
+  const handleSocialOAuth = async (provider: OAuthProviderId, preferredAccountType?: 'personal' | 'business') => {
+    setOauthConnecting(provider);
+    try {
+      const qs = preferredAccountType ? `?accountType=${encodeURIComponent(preferredAccountType)}` : '';
+      const resp = await fetch(`${OAUTH_API_BASE}/api/auth/oauth/${provider}/url${qs}`, {
+        credentials: 'include',
+      });
+      const data = (await resp.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!resp.ok || !data.url) {
+        setOauthConnecting(null);
+        showToast(data.error || `${provider} sign-in is not configured yet.`, 'info');
+        return;
+      }
+
+      // Open provider authorization URL directly in popup (never a container route)
+      const popup = window.open(data.url, 'atline_oauth_popup', 'width=600,height=700');
+      if (!popup) {
+        setOauthConnecting(null);
+        showToast('Please allow popups for this site to continue with social sign-in.', 'error');
+        return;
+      }
+      popupRef.current = popup;
+      stopOAuthPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        stopOAuthPolling();
+        popupRef.current = null;
+        setOauthConnecting(null);
+        void restoreSession();
+      }, 600);
+    } catch {
+      setOauthConnecting(null);
+      showToast(`Could not start ${provider} sign-in.`, 'error');
     }
   };
 
@@ -555,13 +631,30 @@ export function LoginPage() {
                 </form>
               )}
 
-              <button
-                type="button"
-                onClick={() => void handleGoogle()}
-                className="w-full h-9.5 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] text-[12.5px] font-medium text-[#111111] cursor-pointer transition-colors"
-              >
-                Continue with Google
-              </button>
+              <div className="space-y-2 pt-0.5">
+                <div className="flex items-center gap-2 text-[10.5px] text-[#9CA3AF]">
+                  <span className="h-px bg-[#EDEDED] flex-1" />
+                  <span>or continue with</span>
+                  <span className="h-px bg-[#EDEDED] flex-1" />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogle()}
+                    className="h-9 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] text-[12px] font-medium text-[#111111] cursor-pointer transition-colors"
+                  >
+                    Google
+                  </button>
+                  <button
+                    type="button"
+                    disabled={oauthConnecting === 'github'}
+                    onClick={() => void handleSocialOAuth('github', 'personal')}
+                    className="h-9 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] disabled:opacity-50 text-[12px] font-medium text-[#111111] cursor-pointer transition-colors"
+                  >
+                    {oauthConnecting === 'github' ? 'Opening…' : 'GitHub'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -651,6 +744,10 @@ export function LoginPage() {
                         className="w-full h-9.5 pl-7 pr-3 rounded-xl border border-[#E5E7EB] focus:border-[#111111] text-[13px] font-mono text-[#111111] focus:outline-none"
                       />
                     </div>
+                    <HandleAvailabilityHint
+                      value={handle}
+                      onSelectSuggestion={(sug) => setHandle(sug)}
+                    />
                   </div>
                   <div>
                     <label className="block text-[11.5px] font-medium text-[#6B7280] mb-1">
@@ -709,13 +806,25 @@ export function LoginPage() {
                 </button>
               </form>
 
-              <button
-                type="button"
-                onClick={() => void handleGoogle()}
-                className="w-full h-9.5 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] text-[12.5px] font-medium text-[#111111] cursor-pointer transition-colors"
-              >
-                Continue with Google
-              </button>
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogle()}
+                    className="h-9 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] text-[12px] font-medium text-[#111111] cursor-pointer transition-colors"
+                  >
+                    Google
+                  </button>
+                  <button
+                    type="button"
+                    disabled={oauthConnecting === 'github'}
+                    onClick={() => void handleSocialOAuth('github', accountType)}
+                    className="h-9 rounded-full border border-[#E5E7EB] hover:bg-[#F8F8F8] disabled:opacity-50 text-[12px] font-medium text-[#111111] cursor-pointer transition-colors"
+                  >
+                    {oauthConnecting === 'github' ? 'Opening…' : 'GitHub'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

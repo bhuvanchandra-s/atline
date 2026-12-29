@@ -7,18 +7,36 @@ import { z } from 'zod';
 import { ensureSeeded } from './src/db/seed.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
+  checkHandleAvailability,
   createSession,
+  deleteUserAccount,
+  deleteUserSticker,
   ensureAuthSchema,
+  findOrCreateOAuthUser,
   getFullProfileById,
+  getPublicProfileById,
+  listUserStickers,
   loginWithPasscodeServer,
   registerAccount,
   requestServerLoginCode,
   resolveSessionUserId,
   revokeSession,
+  saveUserSticker,
   searchRealUsers,
   updateFullUserProfile,
   verifyServerLoginCode,
 } from './src/server/authService.ts';
+import {
+  OAUTH_PROVIDERS,
+  OAUTH_STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  getOAuthRedirectUri,
+  getProviderCredentials,
+  isAllowedOAuthOrigin,
+  isValidOAuthProvider,
+  renderOAuthCallbackHtml,
+} from './src/server/oauthHelpers.ts';
 import {
   castPollVote,
   createConversation,
@@ -87,19 +105,36 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
 }
 
 function setSessionCookie(res: Response, token: string): void {
+  const isHttpsEnv = isProduction || (process.env['APP_URL'] ?? '').startsWith('https://');
   const base = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${30 * 24 * 60 * 60}`;
-  const attrs = isProduction ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  const attrs = isHttpsEnv ? '; Secure; SameSite=None' : '; SameSite=Lax';
   res.setHeader('Set-Cookie', `${base}${attrs}`);
 }
 
 function clearSessionCookie(res: Response): void {
+  const isHttpsEnv = isProduction || (process.env['APP_URL'] ?? '').startsWith('https://');
   const base = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0`;
-  const attrs = isProduction ? '; Secure; SameSite=None; Partitioned' : '; SameSite=Lax';
+  const attrs = isHttpsEnv ? '; Secure; SameSite=None' : '; SameSite=Lax';
   res.setHeader('Set-Cookie', `${base}${attrs}`);
+}
+
+function setOAuthStateCookie(res: Response, nonce: string, pathScope: string): void {
+  const isHttpsEnv = isProduction || (process.env['APP_URL'] ?? '').startsWith('https://');
+  const base = `${OAUTH_STATE_COOKIE_NAME}=${encodeURIComponent(nonce)}; Path=${pathScope}; HttpOnly; Max-Age=600`;
+  const attrs = isHttpsEnv ? '; Secure; SameSite=None' : '; SameSite=Lax';
+  res.append('Set-Cookie', `${base}${attrs}`);
+}
+
+function clearOAuthStateCookie(res: Response, pathScope: string): void {
+  const isHttpsEnv = isProduction || (process.env['APP_URL'] ?? '').startsWith('https://');
+  const base = `${OAUTH_STATE_COOKIE_NAME}=; Path=${pathScope}; HttpOnly; Max-Age=0`;
+  const attrs = isHttpsEnv ? '; Secure; SameSite=None' : '; SameSite=Lax';
+  res.append('Set-Cookie', `${base}${attrs}`);
 }
 
 function isOriginAllowed(origin?: string): boolean {
   if (!origin) return true;
+  if (isAllowedOAuthOrigin(origin, allowedOrigins)) return true;
   if (allowedOrigins.length === 0) return !isProduction;
   return allowedOrigins.includes(origin);
 }
@@ -159,6 +194,8 @@ function sendRouteError(res: Response, err: unknown): void {
 
 async function startServer() {
   const app = express();
+  // Trust reverse proxy headers (Nginx / Render) so Secure cookies emit reliably
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     cors: allowedOrigins.length > 0 ? { origin: allowedOrigins, credentials: true } : { origin: false },
@@ -410,19 +447,239 @@ async function startServer() {
     }
   });
 
-  // Revoke session & clear HttpOnly cookie
+  // Revoke session & clear HttpOnly cookie (enforce Origin when cookie-authenticated)
   app.post('/api/auth/logout', requireSeeded, async (req, res) => {
     try {
+      const cookies = parseCookies(req.headers.cookie);
       const authHeader = req.headers.authorization;
+      if (cookies[SESSION_COOKIE_NAME] && !authHeader?.startsWith('Bearer ')) {
+        if (!isOriginAllowed(req.headers.origin)) {
+          res.status(403).json({ error: 'Forbidden origin' });
+          return;
+        }
+      }
       if (authHeader?.startsWith('Bearer ')) {
         await revokeSession(authHeader.slice('Bearer '.length).trim());
       }
-      const cookies = parseCookies(req.headers.cookie);
       if (cookies[SESSION_COOKIE_NAME]) {
         await revokeSession(cookies[SESSION_COOKIE_NAME]);
       }
       clearSessionCookie(res);
       res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Return configured status for social OAuth providers (no secrets exposed)
+  app.get('/api/auth/oauth/providers', (_req, res) => {
+    const providers = (Object.keys(OAUTH_PROVIDERS) as Array<keyof typeof OAUTH_PROVIDERS>).map((id) => {
+      const cfg = OAUTH_PROVIDERS[id];
+      const creds = getProviderCredentials(id);
+      return {
+        id: cfg.id,
+        label: cfg.label,
+        businessTag: cfg.businessTag ?? false,
+        configured: creds.configured,
+      };
+    });
+    res.json({ providers });
+  });
+
+  // Generate provider authorization URL for popup OAuth flow
+  app.get('/api/auth/oauth/:provider/url', (req, res) => {
+    const rawProvider = String(req.params.provider || '').toLowerCase();
+    if (!isValidOAuthProvider(rawProvider)) {
+      res.status(400).json({ error: 'Unsupported sign-in provider.' });
+      return;
+    }
+    const cfg = OAUTH_PROVIDERS[rawProvider];
+    const creds = getProviderCredentials(rawProvider);
+    if (!creds.configured) {
+      res.status(503).json({
+        error: `${cfg.label} sign-in requires ${cfg.clientIdEnv} and ${cfg.clientSecretEnv} configured in Settings > Secrets (or Render env vars).`,
+      });
+      return;
+    }
+
+    const accountType: 'personal' | 'business' =
+      req.query.accountType === 'business' ? 'business' : 'personal';
+    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, accountType);
+    const redirectUri = getOAuthRedirectUri(rawProvider);
+
+    setOAuthStateCookie(res, nonce, `/auth/callback/${rawProvider}`);
+
+    const params = new URLSearchParams({
+      client_id: creds.clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: cfg.scope,
+      state,
+    });
+    if (rawProvider === 'github') {
+      params.set('code_challenge', codeChallenge);
+      params.set('code_challenge_method', 'S256');
+    }
+    res.json({ url: `${cfg.authorizeUrl}?${params.toString()}` });
+  });
+
+  // OAuth callback handlers (register with and without trailing slash)
+  app.get(['/auth/callback/:provider', '/auth/callback/:provider/'], requireSeeded, async (req, res) => {
+    const rawProvider = String(req.params.provider || '').toLowerCase();
+    if (!isValidOAuthProvider(rawProvider)) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Unsupported provider'));
+      return;
+    }
+    const cfg = OAUTH_PROVIDERS[rawProvider];
+    const creds = getProviderCredentials(rawProvider);
+    const cookies = parseCookies(req.headers.cookie);
+    const nonceCookie = cookies[OAUTH_STATE_COOKIE_NAME];
+    clearOAuthStateCookie(res, `/auth/callback/${rawProvider}`);
+
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : undefined;
+    const code = typeof req.query.code === 'string' ? req.query.code : undefined;
+    const state = typeof req.query.state === 'string' ? req.query.state : undefined;
+
+    if (errorParam || !code) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, errorParam || 'Sign-in cancelled.'));
+      return;
+    }
+    const stateEntry = consumeOAuthState(rawProvider, state, nonceCookie);
+    if (!stateEntry) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Invalid or expired sign-in state. Please try again.'));
+      return;
+    }
+    if (!creds.configured) {
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, `${cfg.label} credentials are missing on the server.`));
+      return;
+    }
+
+    try {
+      const redirectUri = getOAuthRedirectUri(rawProvider);
+      const tokenBody = new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        code,
+        redirect_uri: redirectUri,
+      });
+      if (rawProvider === 'github') {
+        tokenBody.set('code_verifier', stateEntry.codeVerifier);
+      }
+
+      const tokenResp = await fetch(cfg.tokenUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: tokenBody,
+      });
+      const tokenJson = (await tokenResp.json()) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        throw new Error(tokenJson.error_description || tokenJson.error || 'Token exchange failed');
+      }
+
+      const accessToken = tokenJson.access_token;
+      let providerUserId = '';
+      let email: string | null = null;
+      let displayName = '';
+      let preferredHandle: string | null = null;
+      let avatarUrl: string | null = null;
+
+      {
+        const meResp = await fetch('https://api.github.com/user', {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Atline-App',
+          },
+        });
+        if (!meResp.ok) throw new Error('Could not fetch GitHub profile');
+        const profile = (await meResp.json()) as {
+          id?: number;
+          login?: string;
+          name?: string;
+          email?: string;
+          avatar_url?: string;
+        };
+        providerUserId = String(profile.id || '');
+        preferredHandle = profile.login || profile.name || 'github.user';
+        displayName = profile.name || profile.login || 'GitHub Member';
+        email = profile.email || null;
+        avatarUrl = profile.avatar_url || null;
+        if (!email) {
+          const emailResp = await fetch('https://api.github.com/user/emails', {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Atline-App',
+            },
+          });
+          if (emailResp.ok) {
+            const emails = (await emailResp.json()) as Array<{
+              email: string;
+              primary: boolean;
+              verified: boolean;
+            }>;
+            const primary = emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified);
+            if (primary) email = primary.email;
+          }
+        }
+      }
+
+      if (!providerUserId) {
+        throw new Error(`Missing ${cfg.label} user identifier`);
+      }
+
+      const { token } = await findOrCreateOAuthUser({
+        provider: rawProvider,
+        providerUserId,
+        email,
+        displayName,
+        preferredHandle,
+        avatarUrl,
+        accountType: stateEntry.accountType,
+      });
+      setSessionCookie(res, token);
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err) {
+      console.error(`${rawProvider} OAuth callback error:`, err);
+      // Avoid 502/503/504 (Nginx proxy intercepts those with warmup.html)
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, 'Could not complete social sign-in.'));
+    }
+  });
+
+  // Live @handle availability check + smart Instagram-style suggestions
+  app.get('/api/handles/check', requireSeeded, async (req, res) => {
+    try {
+      const handle = typeof req.query.handle === 'string' ? req.query.handle : '';
+      const userId = await resolveRequestUserId(req).catch(() => null);
+      const result = await checkHandleAvailability(handle, userId);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Public profile view (never leaks another user's private email or phone number)
+  app.get('/api/users/:userId/profile', requireSeeded, async (req, res) => {
+    try {
+      const viewerId = await resolveRequestUserId(req);
+      if (!viewerId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const profile = await getPublicProfileById(req.params.userId, getOnlineUserIds());
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found' });
+        return;
+      }
+      res.json({ profile });
     } catch (err) {
       sendRouteError(res, err);
     }
@@ -593,6 +850,87 @@ async function startServer() {
         void broadcastPrivacyRefresh(c.id).catch(() => {});
       }
       res.json({ profile: updated });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Permanently delete the authenticated user's real account & cascade data
+  app.delete('/api/me/account', requireSeeded, async (req, res) => {
+    try {
+      const userId = await resolveRequestUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      await deleteUserAccount(userId);
+      const sockets = userSockets.get(userId);
+      if (sockets) {
+        for (const sid of sockets) {
+          io.to(sid).emit('account:deleted', { userId });
+        }
+        userSockets.delete(userId);
+      }
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Personal saved & custom created stickers (WhatsApp-style)
+  app.get('/api/stickers', requireSeeded, async (req, res) => {
+    try {
+      const userId = await resolveRequestUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const stickers = await listUserStickers(userId);
+      res.json({ stickers });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stickers', requireSeeded, async (req, res) => {
+    try {
+      const userId = await resolveRequestUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const parsed = z
+        .object({
+          label: z.string().min(1).max(40).default('Sticker'),
+          packId: z.string().max(32).optional(),
+          imageUrl: z.string().min(10).max(2_600_000),
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid sticker payload.' });
+        return;
+      }
+      const sticker = await saveUserSticker(userId, parsed.data);
+      res.status(201).json({ sticker });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/stickers/:id', requireSeeded, async (req, res) => {
+    try {
+      const userId = await resolveRequestUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const ok = await deleteUserSticker(userId, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Sticker not found' });
+        return;
+      }
+      res.json({ ok: true });
     } catch (err) {
       sendRouteError(res, err);
     }

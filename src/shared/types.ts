@@ -49,6 +49,25 @@ export interface PublicUserSearchDTO {
   matchedBy?: 'handle' | 'name' | 'email' | 'phone';
 }
 
+export interface StickerDTO {
+  id: string;
+  userId: string;
+  label: string;
+  packId: string;
+  imageUrl: string;
+  createdAt: string;
+}
+
+export type OAuthProviderId = 'github';
+
+export interface OAuthProviderStatus {
+  id: OAuthProviderId;
+  label: string;
+  businessTag?: boolean;
+  configured: boolean;
+}
+
+
 export interface FolderDTO {
   id: string;
   userId: string;

@@ -40,6 +40,7 @@ import { Avatar } from './Avatar.tsx';
 import { formatFileSize, formatListTime } from '../lib/theme.ts';
 import { getProfileHandle, toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
+import { HandleAvailabilityHint } from './HandleAvailabilityHint.tsx';
 
 const API_BASE =
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -180,6 +181,7 @@ export function SettingsModal() {
   const setGlobalReadReceiptMode = useChatStore((s) => s.setGlobalReadReceiptMode);
   const setChatReadReceiptMode = useChatStore((s) => s.setChatReadReceiptMode);
   const updateProfile = useChatStore((s) => s.updateProfile);
+  const deleteAccount = useChatStore((s) => s.deleteAccount);
   const showToast = useChatStore((s) => s.showToast);
 
   const prefs = usePreferencesStore();
@@ -198,6 +200,9 @@ export function SettingsModal() {
   const [mics, setMics] = useState<{ id: string; label: string }[]>([]);
   const [cams, setCams] = useState<{ id: string; label: string }[]>([]);
   const [notifPerm, setNotifPerm] = useState<string>('default');
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -714,6 +719,11 @@ export function SettingsModal() {
                             className="w-full h-9.5 pl-7 pr-3 rounded-xl bg-[#F3F4F6] border border-transparent focus:border-[#111111]/40 focus:bg-white text-[13.5px] font-mono text-[#111111] focus:outline-none"
                           />
                         </div>
+                        <HandleAvailabilityHint
+                          value={handleDraft}
+                          currentHandle={getProfileHandle(me)}
+                          onSelectSuggestion={(sug) => setHandleDraft(sug)}
+                        />
                       </div>
                     </div>
 
@@ -811,6 +821,74 @@ export function SettingsModal() {
                       </select>
                     </SettingRow>
                   )}
+
+                  {/* Danger Zone: Permanent Account Deletion */}
+                  <div className="mt-6 pt-5 border-t border-rose-100">
+                    <div className="rounded-2xl border border-rose-200 bg-rose-50/50 p-4 space-y-3">
+                      <div>
+                        <h3 className="text-[13.5px] font-semibold text-rose-700">Delete account</h3>
+                        <p className="text-[12px] text-rose-600/90 mt-0.5 leading-snug">
+                          {authMode === 'demo'
+                            ? 'Demo accounts cannot be deleted. Create a real account to test deletion.'
+                            : 'Permanently delete your account, @handle, saved stickers, messages, and sessions. This cannot be undone.'}
+                        </p>
+                      </div>
+                      {authMode !== 'demo' && !deleteDialogOpen && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteConfirmText('');
+                            setDeleteDialogOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-semibold cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Delete my account</span>
+                        </button>
+                      )}
+                      {authMode !== 'demo' && deleteDialogOpen && (
+                        <div className="space-y-2.5 pt-1">
+                          <label className="block text-[11.5px] font-medium text-rose-700">
+                            Type <span className="font-mono font-bold">DELETE</span> to permanently erase @{getProfileHandle(me)}
+                          </label>
+                          <input
+                            type="text"
+                            value={deleteConfirmText}
+                            onChange={(e) => setDeleteConfirmText(e.target.value)}
+                            placeholder="DELETE"
+                            className="w-full h-9 px-3 rounded-xl bg-white border border-rose-300 text-[13px] font-mono text-[#111111] focus:outline-none"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={deleteConfirmText.trim() !== 'DELETE' || deletingAccount}
+                              onClick={async () => {
+                                setDeletingAccount(true);
+                                try {
+                                  await deleteAccount();
+                                } finally {
+                                  setDeletingAccount(false);
+                                }
+                              }}
+                              className="px-4 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-[12px] font-semibold cursor-pointer"
+                            >
+                              {deletingAccount ? 'Deleting…' : 'Confirm delete'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteDialogOpen(false);
+                                setDeleteConfirmText('');
+                              }}
+                              className="px-3.5 py-1.5 rounded-full border border-[#E5E7EB] bg-white text-[#4B5563] text-[12px] font-medium cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
 

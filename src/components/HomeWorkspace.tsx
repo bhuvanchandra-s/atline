@@ -25,6 +25,7 @@ import {
   BUSINESS_ACCOUNTS,
   getProfileHandle,
   mergeDirectory,
+  toHandle,
   type HandleDirectoryEntry,
 } from '../lib/handles.ts';
 import type { PublicUserSearchDTO } from '../shared/types.ts';
@@ -113,6 +114,8 @@ export function HomeWorkspace() {
   const authMode = useChatStore((s) => s.authMode);
   const searchUsers = useChatStore((s) => s.searchUsers);
   const setNewChatOpen = useChatStore((s) => s.setNewChatOpen);
+  const setViewingProfileUserId = useChatStore((s) => s.setViewingProfileUserId);
+  const toggleArchiveConversation = useChatStore((s) => s.toggleArchiveConversation);
 
   const userProfiles = usePreferencesStore((s) => s.userProfiles);
 
@@ -442,21 +445,117 @@ export function HomeWorkspace() {
 
   /* ───── MESSAGE REQUESTS ───── */
   if (railTab === 'requests') {
+    // Also surface real incoming 1-on-1 conversations where the other person messaged first and the user has unread messages
+    const realIncomingRequests =
+      authMode === 'new-user'
+        ? conversations.filter((c) => {
+            if (c.type !== 'direct' || c.archived) return false;
+            const peer = c.participants.find((p) => p.userId !== me?.id);
+            if (!peer || !c.lastMessage) return false;
+            return c.lastMessage.senderId === peer.userId && c.unreadCount > 0;
+          })
+        : [];
+    const totalCount = requests.length + realIncomingRequests.length;
+
     return (
       <main className="flex-1 min-w-0 bg-white flex flex-col h-full overflow-hidden">
         <TopHeader title="Message Requests" />
         <div className="flex-1 overflow-y-auto thin-scroll px-6 py-6">
           <div className="max-w-2xl mx-auto space-y-4">
-            <p className="text-[12.5px] text-[#6B7280]">
-              People and businesses who message your <strong className="text-[#111111]">@{me ? getProfileHandle(me) : 'handle'}</strong> land here first. Your phone number and read receipts stay private until you accept.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[12.5px] text-[#6B7280] max-w-md">
+                Messages from new people to <strong className="text-[#111111]">@{me ? getProfileHandle(me) : 'handle'}</strong> appear here. Your email, phone number, and read receipts stay private until you accept.
+              </p>
+              {requests.length > 1 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      requests.forEach((r) => void handleAcceptRequest(r));
+                      showToast('Accepted all pending requests', 'success');
+                    }}
+                    className="px-3 py-1 rounded-full bg-[#111111] hover:bg-[#262626] text-white text-[11.5px] font-medium cursor-pointer"
+                  >
+                    Accept all
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      requests.forEach((r) => handleDeclineRequest(r));
+                    }}
+                    className="px-3 py-1 rounded-full border border-[#E5E7EB] hover:bg-[#F5F5F5] text-[#4B5563] text-[11.5px] font-medium cursor-pointer"
+                  >
+                    Clear all
+                  </button>
+                </div>
+              )}
+            </div>
 
-            {requests.length === 0 ? (
-              <div className="py-16 text-center rounded-2xl border border-dashed border-[#E5E7EB] text-sm text-[#9CA3AF]">
-                No pending message requests.
+            {totalCount === 0 ? (
+              <div className="py-16 text-center rounded-2xl border border-dashed border-[#E5E7EB] space-y-2">
+                <div className="text-sm font-medium text-[#111111]">You&apos;re all caught up</div>
+                <p className="text-xs text-[#9CA3AF]">
+                  No pending message requests right now.
+                </p>
               </div>
             ) : (
               <div className="space-y-3">
+                {realIncomingRequests.map((c) => {
+                  const peer = c.participants.find((p) => p.userId !== me?.id);
+                  const peerHandle = peer?.handle || toHandle(c.name);
+                  return (
+                    <div
+                      key={c.id}
+                      className="rounded-2xl border border-[#EAEAEA] bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (peer) setViewingProfileUserId(peer.userId);
+                        }}
+                        className="flex items-start gap-3 min-w-0 text-left cursor-pointer group"
+                      >
+                        <Avatar name={c.name} color={c.avatarColor} src={c.avatarUrl} size="md" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-display font-semibold text-[14px] text-[#111111] group-hover:underline">
+                              {c.name}
+                            </span>
+                            <span className="text-[11.5px] font-mono text-[#9CA3AF]">
+                              @{peerHandle}
+                            </span>
+                          </div>
+                          <p className="text-[13px] text-[#4B5563] mt-1 leading-relaxed truncate max-w-md">
+                            {c.lastMessage?.content || 'Sent you a message'}
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void selectConversation(c.id);
+                            setRailTab('chats');
+                          }}
+                          className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#111111] hover:bg-[#262626] text-white text-[12px] font-medium cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Accept &amp; Open
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void toggleArchiveConversation(c.id, true)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E5E7EB] hover:bg-[#F5F5F5] text-[#4B5563] text-[12px] font-medium cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          Hide
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
                 {requests.map((r) => (
                   <div
                     key={r.id}
@@ -465,7 +564,7 @@ export function HomeWorkspace() {
                     <div className="flex items-start gap-3 min-w-0">
                       <Avatar name={r.senderName} color={r.avatarColor} size="md" />
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-display font-semibold text-[14px] text-[#111111]">
                             {r.senderName}
                           </span>
@@ -482,6 +581,7 @@ export function HomeWorkspace() {
 
                     <div className="flex items-center gap-2 shrink-0">
                       <button
+                        type="button"
                         onClick={() => void handleAcceptRequest(r)}
                         className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-[#111111] hover:bg-[#262626] text-white text-[12px] font-medium cursor-pointer"
                       >
@@ -489,6 +589,7 @@ export function HomeWorkspace() {
                         Accept
                       </button>
                       <button
+                        type="button"
                         onClick={() => handleDeclineRequest(r)}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E5E7EB] hover:bg-[#F5F5F5] text-[#4B5563] text-[12px] font-medium cursor-pointer"
                       >

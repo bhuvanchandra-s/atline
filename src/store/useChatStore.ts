@@ -15,6 +15,7 @@ import type {
   ProfileDTO,
   PublicUserSearchDTO,
   ReadReceiptSummaryDTO,
+  StickerDTO,
   ThemeColorKey,
 } from '../shared/types.ts';
 
@@ -102,6 +103,8 @@ interface ChatStore {
   inviteModalOpen: boolean;
   activeCall: ActiveCallState | null;
   lightboxMedia: AttachmentDTO | null;
+  viewingProfileUserId: string | null;
+  stickers: StickerDTO[];
   toast: { message: string; kind: 'info' | 'error' | 'success' } | null;
 
   bootstrapped: boolean;
@@ -162,6 +165,18 @@ interface ChatStore {
   enterGoogleSession: (firebaseIdToken: string) => Promise<{ ok: boolean; error?: string }>;
   restoreSession: () => Promise<void>;
   searchUsers: (query: string) => Promise<PublicUserSearchDTO[]>;
+  checkHandleAvailability: (handle: string) => Promise<{
+    normalized: string;
+    available: boolean;
+    reason?: string;
+    suggestions: string[];
+  }>;
+  fetchPublicProfile: (userId: string) => Promise<(PublicUserSearchDTO & { roleTitle?: string; lastSeen?: string | null }) | null>;
+  setViewingProfileUserId: (userId: string | null) => void;
+  loadStickers: () => Promise<void>;
+  saveSticker: (sticker: { label: string; packId?: string; imageUrl: string }) => Promise<boolean>;
+  deleteSticker: (stickerId: string) => Promise<void>;
+  deleteAccount: () => Promise<{ ok: boolean; error?: string }>;
   enterDemoWorkspace: () => void;
   signOut: () => void;
 
@@ -723,6 +738,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
     inviteModalOpen: false,
     activeCall: null,
     lightboxMedia: null,
+    viewingProfileUserId: null,
+    stickers: [],
     toast: null,
 
     bootstrapped: false,
@@ -1008,6 +1025,106 @@ export const useChatStore = create<ChatStore>((set, get) => {
         return [];
       }
     },
+    checkHandleAvailability: async (handle) => {
+      const headers: Record<string, string> = {};
+      if (memorySessionToken) headers.Authorization = `Bearer ${memorySessionToken}`;
+      const res = await fetch(
+        `${API_BASE_URL}/api/handles/check?handle=${encodeURIComponent(handle)}`,
+        { credentials: 'include', headers },
+      );
+      if (!res.ok) {
+        return { normalized: handle, available: true, suggestions: [] };
+      }
+      return (await res.json()) as {
+        normalized: string;
+        available: boolean;
+        reason?: string;
+        suggestions: string[];
+      };
+    },
+    fetchPublicProfile: async (userId) => {
+      try {
+        const res = await apiFetch<{
+          profile: PublicUserSearchDTO & { roleTitle?: string; lastSeen?: string | null };
+        }>(get().activeUserId, `/api/users/${encodeURIComponent(userId)}/profile`);
+        return res.profile;
+      } catch {
+        return null;
+      }
+    },
+    setViewingProfileUserId: (viewingProfileUserId) => set({ viewingProfileUserId }),
+    loadStickers: async () => {
+      try {
+        const res = await apiFetch<{ stickers: StickerDTO[] }>(get().activeUserId, '/api/stickers');
+        set({ stickers: res.stickers });
+      } catch {
+        // ignore if unavailable
+      }
+    },
+    saveSticker: async (sticker) => {
+      try {
+        const res = await apiFetch<{ sticker: StickerDTO }>(get().activeUserId, '/api/stickers', {
+          method: 'POST',
+          body: JSON.stringify(sticker),
+        });
+        set((s) => ({
+          stickers: s.stickers.some((st) => st.id === res.sticker.id)
+            ? s.stickers
+            : [res.sticker, ...s.stickers],
+        }));
+        get().showToast(`Saved "${res.sticker.label}" to your stickers`, 'success');
+        return true;
+      } catch (err) {
+        get().showToast((err as Error).message || 'Could not save sticker.', 'error');
+        return false;
+      }
+    },
+    deleteSticker: async (stickerId) => {
+      try {
+        await apiFetch(get().activeUserId, `/api/stickers/${encodeURIComponent(stickerId)}`, {
+          method: 'DELETE',
+        });
+        set((s) => ({ stickers: s.stickers.filter((st) => st.id !== stickerId) }));
+        get().showToast('Sticker deleted', 'info');
+      } catch (err) {
+        get().showToast((err as Error).message || 'Could not delete sticker.', 'error');
+      }
+    },
+    deleteAccount: async () => {
+      try {
+        await apiFetch(get().activeUserId, '/api/me/account', { method: 'DELETE' });
+        memorySessionToken = null;
+        get().disconnectSocket();
+        saveAuthSession({ mode: 'login', startedConvIds: [] });
+        set({
+          authMode: 'login',
+          authChecking: false,
+          bootstrapped: false,
+          me: null,
+          profiles: [],
+          conversations: [],
+          messagesByConv: {},
+          mediaByConv: {},
+          typingByConv: {},
+          stickers: [],
+          userStartedConvIds: [],
+          activeConversationId: null,
+          viewingProfileUserId: null,
+          settingsOpen: false,
+          authModalOpen: false,
+          mobileNavOpen: false,
+          activeCall: null,
+          chatDrawerOpen: false,
+          railTab: 'home',
+        });
+        get().showToast('Your account has been permanently deleted.', 'info');
+        return { ok: true };
+      } catch (err) {
+        const msg = (err as Error).message || 'Could not delete account.';
+        get().showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
     enterDemoWorkspace: () => {
       memorySessionToken = null;
       const demoId = readInitialUserId();
@@ -1052,6 +1169,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
         authModalOpen: false,
         mobileNavOpen: false,
         activeCall: null,
+        viewingProfileUserId: null,
+        stickers: [],
         chatDrawerOpen: false,
         railTab: 'home',
       });
@@ -1103,6 +1222,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         });
 
         connectSocket(data.me.id);
+        void get().loadStickers();
 
         if (preferred) {
           await get().selectConversation(preferred);

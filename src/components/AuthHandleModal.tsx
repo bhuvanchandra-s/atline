@@ -19,6 +19,7 @@ import {
 import { getProfileHandle, toHandle } from '../lib/handles.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import { AtlineLogo } from './AtlineLogo.tsx';
+import { HandleAvailabilityHint } from './HandleAvailabilityHint.tsx';
 
 const GENDER_OPTIONS: { value: GenderOption; label: string }[] = [
   { value: 'male', label: 'Male' },
@@ -288,6 +289,11 @@ export function AuthHandleModal() {
                       className="w-full h-9.5 pl-7 pr-3 rounded-xl border border-[#E5E7EB] focus:border-[#111111] text-[13px] font-mono text-[#111111] focus:outline-none"
                     />
                   </div>
+                  <HandleAvailabilityHint
+                    value={handle}
+                    currentHandle={me ? getProfileHandle(me) : undefined}
+                    onSelectSuggestion={(sug) => setHandle(sug)}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-[#6B7280] mb-1">

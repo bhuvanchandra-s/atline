@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import { and, eq, gt, ilike, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, ilike, ne, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { authSessions, folders, profiles, userPresence } from '../db/schema.ts';
+import { authSessions, folders, profiles, userPresence, userStickers } from '../db/schema.ts';
 import { SEED_FOLDER_DEFS } from '../db/seed.ts';
-import type { ProfileDTO, PublicUserSearchDTO } from '../shared/types.ts';
+import type { ProfileDTO, PublicUserSearchDTO, StickerDTO } from '../shared/types.ts';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -34,6 +34,17 @@ export async function ensureAuthSchema(): Promise<void> {
         created_at timestamptz NOT NULL DEFAULT now()
       )
     `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS user_stickers (
+        id text PRIMARY KEY,
+        user_id text NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        label text NOT NULL DEFAULT 'Sticker',
+        pack_id text NOT NULL DEFAULT 'custom',
+        image_url text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_stickers_user_idx ON user_stickers (user_id, created_at)`);
 
     // Tag seeded demo accounts clearly & assign stable handles if missing
     const seedHandles: Array<[string, string]> = [
@@ -621,3 +632,327 @@ export async function updateFullUserProfile(
   }
   return getFullProfileById(userId);
 }
+
+/**
+ * Deletes a real user account permanently. Foreign-key cascades remove sessions,
+ * folders, stickers, participation rows, presence, and sent messages.
+ * Seeded demo accounts are protected from deletion.
+ */
+export async function deleteUserAccount(userId: string): Promise<void> {
+  await ensureAuthSchema();
+  if (SEED_IDS.includes(userId)) {
+    throw Object.assign(new Error('Demo workspace accounts cannot be deleted.'), { status: 403 });
+  }
+  const existing = await db
+    .select({ id: profiles.id, isSeededDemo: profiles.isSeededDemo })
+    .from(profiles)
+    .where(eq(profiles.id, userId))
+    .limit(1);
+  if (!existing[0]) {
+    throw Object.assign(new Error('Account not found.'), { status: 404 });
+  }
+  if (existing[0].isSeededDemo) {
+    throw Object.assign(new Error('Demo workspace accounts cannot be deleted.'), { status: 403 });
+  }
+  await db.delete(authSessions).where(eq(authSessions.userId, userId));
+  await db.delete(profiles).where(eq(profiles.id, userId));
+}
+
+export async function findOrCreateOAuthUser(params: {
+  provider: 'github';
+  providerUserId: string;
+  email?: string | null;
+  displayName: string;
+  preferredHandle?: string | null;
+  avatarUrl?: string | null;
+  accountType?: 'personal' | 'business';
+}): Promise<{ token: string; profile: ProfileDTO }> {
+  await ensureAuthSchema();
+  const providerUid = `${params.provider}:${params.providerUserId}`;
+  const cleanEmail = (params.email ?? '').trim().toLowerCase() || `${params.provider}.${params.providerUserId.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}@social.atline.local`;
+
+  // 1) Existing linked social account
+  const byProvider = await db
+    .select({ id: profiles.id })
+    .from(profiles)
+    .where(eq(profiles.firebaseUid, providerUid))
+    .limit(1);
+
+  if (byProvider[0]) {
+    const token = await createSession(byProvider[0].id);
+    const profile = (await getFullProfileById(byProvider[0].id, new Set([byProvider[0].id])))!;
+    return { token, profile };
+  }
+
+  // 2) Existing real account with matching verified email (link smoothly)
+  if (params.email && params.email.includes('@')) {
+    const byEmail = await db
+      .select({ id: profiles.id, isSeededDemo: profiles.isSeededDemo })
+      .from(profiles)
+      .where(eq(profiles.email, cleanEmail))
+      .limit(1);
+    if (byEmail[0] && !byEmail[0].isSeededDemo) {
+      await db
+        .update(profiles)
+        .set({ firebaseUid: providerUid })
+        .where(eq(profiles.id, byEmail[0].id));
+      const token = await createSession(byEmail[0].id);
+      const profile = (await getFullProfileById(byEmail[0].id, new Set([byEmail[0].id])))!;
+      return { token, profile };
+    }
+  }
+
+  // 3) Create a brand new real PostgreSQL account with unique canonical @handle
+  const baseHandle =
+    normalizeHandle(params.preferredHandle || params.displayName || cleanEmail.split('@')[0]) ||
+    params.provider;
+  let candidateHandle = baseHandle.length >= 3 ? baseHandle : `${baseHandle}.at`;
+  for (let i = 0; i < 12; i++) {
+    const taken = await db
+      .select({ id: profiles.id })
+      .from(profiles)
+      .where(eq(profiles.handle, candidateHandle))
+      .limit(1);
+    if (taken.length === 0) break;
+    candidateHandle = `${baseHandle.slice(0, 24)}.${crypto.randomInt(10, 9999)}`;
+  }
+
+  const userId = `user-${crypto.randomUUID().slice(0, 12)}`;
+  const accountType = params.accountType === 'business' ? 'business' : 'personal';
+  const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+  const safeAvatar = isValidAvatarDataOrUrl(params.avatarUrl);
+  const displayName = params.displayName.trim().slice(0, 60) || candidateHandle;
+
+  await db.insert(profiles).values({
+    id: userId,
+    firebaseUid: providerUid,
+    email: cleanEmail,
+    handle: candidateHandle,
+    displayName,
+    roleTitle: accountType === 'business' ? `Business · @${candidateHandle}` : `@${candidateHandle}`,
+    accountType,
+    isSeededDemo: false,
+    avatarUrl: safeAvatar,
+    avatarColor: color,
+    bio: '',
+    defaultReadReceiptMode: 'ON',
+  });
+
+  await db.insert(userPresence).values({ userId, status: 'online', lastSeen: new Date() });
+
+  for (const def of SEED_FOLDER_DEFS) {
+    await db.insert(folders).values({
+      id: `fld-${userId}-${def.key.toLowerCase()}`,
+      userId,
+      name: def.name,
+      icon: def.icon,
+      sortOrder: def.sortOrder,
+      isCollapsed: false,
+    });
+  }
+
+  const token = await createSession(userId);
+  const profile = (await getFullProfileById(userId, new Set([userId])))!;
+  return { token, profile };
+}
+
+// ============================================================================
+// STICKERS CRUD (WhatsApp-style saved & custom stickers stored per user)
+// ============================================================================
+
+export async function listUserStickers(userId: string): Promise<StickerDTO[]> {
+  await ensureAuthSchema();
+  const rows = await db
+    .select()
+    .from(userStickers)
+    .where(eq(userStickers.userId, userId))
+    .orderBy(desc(userStickers.createdAt))
+    .limit(120);
+  return rows.map((r) => ({
+    id: r.id,
+    userId: r.userId,
+    label: r.label,
+    packId: r.packId,
+    imageUrl: r.imageUrl,
+    createdAt: r.createdAt.toISOString(),
+  }));
+}
+
+export async function saveUserSticker(
+  userId: string,
+  params: { label: string; packId?: string; imageUrl: string },
+): Promise<StickerDTO> {
+  await ensureAuthSchema();
+  const safeUrl = isValidAvatarDataOrUrl(params.imageUrl);
+  if (!safeUrl) {
+    throw Object.assign(new Error('Invalid sticker image format or size.'), { status: 400 });
+  }
+  const cleanLabel = (params.label || 'Sticker').trim().slice(0, 40) || 'Sticker';
+  const cleanPack = (params.packId || 'custom').trim().slice(0, 32) || 'custom';
+
+  // Deduplicate exact same sticker image for this user
+  const existing = await db
+    .select()
+    .from(userStickers)
+    .where(and(eq(userStickers.userId, userId), eq(userStickers.imageUrl, safeUrl)))
+    .limit(1);
+  if (existing[0]) {
+    return {
+      id: existing[0].id,
+      userId: existing[0].userId,
+      label: existing[0].label,
+      packId: existing[0].packId,
+      imageUrl: existing[0].imageUrl,
+      createdAt: existing[0].createdAt.toISOString(),
+    };
+  }
+
+  const id = `stk-${crypto.randomUUID().slice(0, 12)}`;
+  const [inserted] = await db
+    .insert(userStickers)
+    .values({
+      id,
+      userId,
+      label: cleanLabel,
+      packId: cleanPack,
+      imageUrl: safeUrl,
+    })
+    .returning();
+
+  return {
+    id: inserted.id,
+    userId: inserted.userId,
+    label: inserted.label,
+    packId: inserted.packId,
+    imageUrl: inserted.imageUrl,
+    createdAt: inserted.createdAt.toISOString(),
+  };
+}
+
+export async function deleteUserSticker(userId: string, stickerId: string): Promise<boolean> {
+  await ensureAuthSchema();
+  const deleted = await db
+    .delete(userStickers)
+    .where(and(eq(userStickers.id, stickerId), eq(userStickers.userId, userId)))
+    .returning({ id: userStickers.id });
+  return deleted.length > 0;
+}
+
+/**
+ * Checks whether a canonical @handle is available in PostgreSQL and, if taken
+ * or too short, returns up to 4 verified-available Instagram-style suggestions.
+ */
+export async function checkHandleAvailability(
+  rawHandle: string,
+  excludeUserId?: string | null,
+): Promise<{
+  normalized: string;
+  available: boolean;
+  reason?: string;
+  suggestions: string[];
+}> {
+  await ensureAuthSchema();
+  const normalized = normalizeHandle(rawHandle);
+  if (normalized.length < 3) {
+    return {
+      normalized,
+      available: false,
+      reason: 'Use at least 3 letters, numbers, dots, or underscores.',
+      suggestions: [],
+    };
+  }
+
+  const takenRows = await db
+    .select({ id: profiles.id })
+    .from(profiles)
+    .where(
+      excludeUserId
+        ? and(eq(profiles.handle, normalized), ne(profiles.id, excludeUserId))
+        : eq(profiles.handle, normalized),
+    )
+    .limit(1);
+
+  if (takenRows.length === 0) {
+    return { normalized, available: true, suggestions: [] };
+  }
+
+  // Generate candidate alternatives and verify none exist in DB
+  const base = normalized.slice(0, 22).replace(/[._]+$/, '');
+  const candidates = [
+    `${base}.real`,
+    `${base}.app`,
+    `${base}_${crypto.randomInt(10, 99)}`,
+    `its.${base}`,
+    `${base}.${new Date().getFullYear().toString().slice(-2)}`,
+    `hey.${base}`,
+    `${base}_${crypto.randomInt(100, 999)}`,
+  ]
+    .map((c) => normalizeHandle(c))
+    .filter((c, i, arr) => c.length >= 3 && c !== normalized && arr.indexOf(c) === i);
+
+  const suggestions: string[] = [];
+  for (const cand of candidates) {
+    if (suggestions.length >= 4) break;
+    const hit = await db
+      .select({ id: profiles.id })
+      .from(profiles)
+      .where(eq(profiles.handle, cand))
+      .limit(1);
+    if (hit.length === 0) suggestions.push(cand);
+  }
+
+  return {
+    normalized,
+    available: false,
+    reason: `@${normalized} is already taken.`,
+    suggestions,
+  };
+}
+
+/**
+ * Returns a public profile view for the Instagram-style Profile Page modal.
+ * NEVER leaks private email or raw phone number for another user.
+ */
+export async function getPublicProfileById(
+  targetUserId: string,
+  onlineIds: Set<string>,
+): Promise<PublicUserSearchDTO & { roleTitle: string; lastSeen: string | null } | null> {
+  await ensureAuthSchema();
+  const [r] = await db
+    .select({
+      id: profiles.id,
+      handle: profiles.handle,
+      displayName: profiles.displayName,
+      roleTitle: profiles.roleTitle,
+      accountType: profiles.accountType,
+      bio: profiles.bio,
+      gender: profiles.gender,
+      website: profiles.website,
+      avatarUrl: profiles.avatarUrl,
+      avatarColor: profiles.avatarColor,
+      status: userPresence.status,
+      lastSeen: userPresence.lastSeen,
+    })
+    .from(profiles)
+    .leftJoin(userPresence, eq(userPresence.userId, profiles.id))
+    .where(eq(profiles.id, targetUserId))
+    .limit(1);
+  if (!r) return null;
+  const h = r.handle || normalizeHandle(r.displayName) || 'member';
+  return {
+    id: r.id,
+    handle: h,
+    displayName: r.displayName,
+    roleTitle: r.roleTitle,
+    accountType: r.accountType === 'business' ? 'business' : 'personal',
+    bio: r.bio ?? '',
+    gender: r.gender ?? '',
+    website: r.website ?? '',
+    avatarUrl: r.avatarUrl,
+    avatarColor: r.avatarColor,
+    status: onlineIds.has(r.id) ? 'online' : (r.status ?? 'offline'),
+    lastSeen: r.lastSeen ? r.lastSeen.toISOString() : null,
+  };
+}
+
+
