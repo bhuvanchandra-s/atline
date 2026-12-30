@@ -13,6 +13,7 @@ import {
   deleteUserSticker,
   ensureAuthSchema,
   findOrCreateOAuthUser,
+  followUser,
   getFullProfileById,
   getPublicProfileById,
   listUserStickers,
@@ -23,6 +24,7 @@ import {
   revokeSession,
   saveUserSticker,
   searchRealUsers,
+  unfollowUser,
   updateFullUserProfile,
   verifyServerLoginCode,
 } from './src/server/authService.ts';
@@ -504,7 +506,9 @@ async function startServer() {
 
     const accountType: 'personal' | 'business' =
       req.query.accountType === 'business' ? 'business' : 'personal';
-    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, accountType);
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const returnOrigin = reqOrigin && isOriginAllowed(reqOrigin) ? reqOrigin : undefined;
+    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, accountType, returnOrigin);
     const redirectUri = getOAuthRedirectUri(rawProvider);
 
     setOAuthStateCookie(res, nonce, `/auth/callback/${rawProvider}`);
@@ -550,7 +554,7 @@ async function startServer() {
       return;
     }
     if (!creds.configured) {
-      res.status(500).type('html').send(renderOAuthCallbackHtml(false, `${cfg.label} credentials are missing on the server.`));
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, `${cfg.label} credentials are missing on the server.`, stateEntry.returnOrigin));
       return;
     }
 
@@ -646,7 +650,7 @@ async function startServer() {
         accountType: stateEntry.accountType,
       });
       setSessionCookie(res, token);
-      res.type('html').send(renderOAuthCallbackHtml(true));
+      res.type('html').send(renderOAuthCallbackHtml(true, undefined, stateEntry.returnOrigin));
     } catch (err) {
       console.error(`${rawProvider} OAuth callback error:`, err);
       // Avoid 502/503/504 (Nginx proxy intercepts those with warmup.html)
@@ -666,7 +670,7 @@ async function startServer() {
     }
   });
 
-  // Public profile view (never leaks another user's private email or phone number)
+  // Public profile view (never leaks private email, phone, or exact metadata)
   app.get('/api/users/:userId/profile', requireSeeded, async (req, res) => {
     try {
       const viewerId = await resolveRequestUserId(req);
@@ -674,7 +678,53 @@ async function startServer() {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
-      const profile = await getPublicProfileById(req.params.userId, getOnlineUserIds());
+      const profile = await getPublicProfileById(req.params.userId, getOnlineUserIds(), viewerId);
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found' });
+        return;
+      }
+      res.json({ profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Follow user (idempotent)
+  app.post('/api/users/:userId/follow', requireSeeded, async (req, res) => {
+    try {
+      const viewerId = await resolveRequestUserId(req);
+      if (!viewerId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const targetId = String(req.params.userId || '').trim();
+      if (!targetId || targetId === viewerId) {
+        res.status(400).json({ error: 'Cannot follow this account.' });
+        return;
+      }
+      await followUser(viewerId, targetId);
+      const profile = await getPublicProfileById(targetId, getOnlineUserIds(), viewerId);
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found' });
+        return;
+      }
+      res.json({ profile });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  // Unfollow user (idempotent)
+  app.delete('/api/users/:userId/follow', requireSeeded, async (req, res) => {
+    try {
+      const viewerId = await resolveRequestUserId(req);
+      if (!viewerId) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const targetId = String(req.params.userId || '').trim();
+      await unfollowUser(viewerId, targetId);
+      const profile = await getPublicProfileById(targetId, getOnlineUserIds(), viewerId);
       if (!profile) {
         res.status(404).json({ error: 'Profile not found' });
         return;

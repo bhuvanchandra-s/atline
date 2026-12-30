@@ -9,6 +9,7 @@ interface PendingStateEntry {
   nonceHash: string;
   codeVerifier: string;
   accountType: 'personal' | 'business';
+  returnOrigin: string;
   expiresAt: number;
 }
 
@@ -96,6 +97,7 @@ export function getProviderCredentials(provider: OAuthProviderId): {
 export function createOAuthState(
   provider: OAuthProviderId,
   accountType: 'personal' | 'business',
+  returnOrigin?: string,
 ): { state: string; nonce: string; codeChallenge: string } {
   const now = Date.now();
   for (const [key, entry] of pendingStates.entries()) {
@@ -109,11 +111,15 @@ export function createOAuthState(
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const safeReturnOrigin = returnOrigin && /^https?:\/\/[^/\s]+$/i.test(returnOrigin)
+    ? returnOrigin
+    : getExpectedOrigin();
   pendingStates.set(state, {
     provider,
     nonceHash: sha256Hex(nonce),
     codeVerifier,
     accountType,
+    returnOrigin: safeReturnOrigin,
     expiresAt: now + STATE_TTL_MS,
   });
   return {
@@ -149,11 +155,17 @@ export function consumeOAuthState(
 export function renderOAuthCallbackHtml(
   success: boolean,
   errorMessage?: string,
+  targetOrigin?: string,
 ): string {
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS' }
     : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'Authentication failed' };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeTargetOrigin = targetOrigin && /^https?:\/\/[^/\s]+$/i.test(targetOrigin)
+    ? targetOrigin
+    : getExpectedOrigin();
+  const safeTargetOriginJson = JSON.stringify(safeTargetOrigin).replace(/</g, '\\u003c');
+  const safeFallbackUrlJson = JSON.stringify(`${safeTargetOrigin}/`).replace(/</g, '\\u003c');
   const statusText = success
     ? 'Authentication successful. This window will close automatically.'
     : errorMessage || 'Authentication failed. You can close this window and try again.';
@@ -168,11 +180,13 @@ export function renderOAuthCallbackHtml(
     <script>
       (function () {
         var msg = ${safeJson};
+        var targetOrigin = ${safeTargetOriginJson};
+        var fallbackUrl = ${safeFallbackUrlJson};
         if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
+          window.opener.postMessage(msg, targetOrigin);
           window.close();
         } else {
-          window.location.href = '/';
+          window.location.href = fallbackUrl;
         }
       })();
     </script>

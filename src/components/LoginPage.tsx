@@ -249,9 +249,17 @@ export function LoginPage() {
   };
 
   useEffect(() => {
+    let expectedOrigin = window.location.origin;
+    if (OAUTH_API_BASE) {
+      try {
+        expectedOrigin = new URL(OAUTH_API_BASE).origin;
+      } catch {
+        expectedOrigin = window.location.origin;
+      }
+    }
     const onMessage = (event: MessageEvent) => {
-      // Strictly validate exact same origin and active popup source
-      if (event.origin !== window.location.origin) return;
+      // Strictly validate exact expected OAuth callback origin and active popup source
+      if (event.origin !== expectedOrigin && event.origin !== window.location.origin) return;
       if (!popupRef.current || event.source !== popupRef.current) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         stopOAuthPolling();

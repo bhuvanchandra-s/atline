@@ -13,6 +13,7 @@ import type {
   MessageDTO,
   NotificationItemDTO,
   ProfileDTO,
+  PublicProfileFullDTO,
   PublicUserSearchDTO,
   ReadReceiptSummaryDTO,
   StickerDTO,
@@ -171,7 +172,9 @@ interface ChatStore {
     reason?: string;
     suggestions: string[];
   }>;
-  fetchPublicProfile: (userId: string) => Promise<(PublicUserSearchDTO & { roleTitle?: string; lastSeen?: string | null }) | null>;
+  fetchPublicProfile: (userId: string) => Promise<PublicProfileFullDTO | null>;
+  followUser: (userId: string) => Promise<PublicProfileFullDTO | null>;
+  unfollowUser: (userId: string) => Promise<PublicProfileFullDTO | null>;
   setViewingProfileUserId: (userId: string | null) => void;
   loadStickers: () => Promise<void>;
   saveSticker: (sticker: { label: string; packId?: string; imageUrl: string }) => Promise<boolean>;
@@ -1044,11 +1047,38 @@ export const useChatStore = create<ChatStore>((set, get) => {
     },
     fetchPublicProfile: async (userId) => {
       try {
-        const res = await apiFetch<{
-          profile: PublicUserSearchDTO & { roleTitle?: string; lastSeen?: string | null };
-        }>(get().activeUserId, `/api/users/${encodeURIComponent(userId)}/profile`);
+        const res = await apiFetch<{ profile: PublicProfileFullDTO }>(
+          get().activeUserId,
+          `/api/users/${encodeURIComponent(userId)}/profile`,
+        );
         return res.profile;
       } catch {
+        return null;
+      }
+    },
+    followUser: async (userId) => {
+      try {
+        const res = await apiFetch<{ profile: PublicProfileFullDTO }>(
+          get().activeUserId,
+          `/api/users/${encodeURIComponent(userId)}/follow`,
+          { method: 'POST' },
+        );
+        return res.profile;
+      } catch (err) {
+        get().showToast((err as Error).message || 'Could not follow user.', 'error');
+        return null;
+      }
+    },
+    unfollowUser: async (userId) => {
+      try {
+        const res = await apiFetch<{ profile: PublicProfileFullDTO }>(
+          get().activeUserId,
+          `/api/users/${encodeURIComponent(userId)}/follow`,
+          { method: 'DELETE' },
+        );
+        return res.profile;
+      } catch (err) {
+        get().showToast((err as Error).message || 'Could not unfollow user.', 'error');
         return null;
       }
     },
@@ -1196,16 +1226,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
           calls: CallLogDTO[];
         }>(targetUserId, '/api/bootstrap');
 
+        // Privacy-first startup: never auto-open the last conversation on boot.
+        // Preserve activeConversationId only if the user already opened one in this live tab.
         const session = get();
-        const isNewEmpty = session.authMode === 'new-user';
-        const preferred =
-          data.conversations.find((c) => c.id === session.activeConversationId && !c.archived)?.id ??
-          (isNewEmpty
-            ? data.conversations.find((c) => !c.archived)?.id ?? null
-            : data.conversations.find((c) => c.id === 'conv-marketing-hub')?.id ??
-              data.conversations.find((c) => !c.archived)?.id ??
-              data.conversations[0]?.id ??
-              null);
+        const stillValidActive =
+          session.bootstrapped &&
+          session.activeConversationId &&
+          data.conversations.some((c) => c.id === session.activeConversationId)
+            ? session.activeConversationId
+            : null;
 
         set({
           activeUserId: data.me.id,
@@ -1215,8 +1244,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
           conversations: data.conversations,
           bookmarks: data.bookmarks,
           calls: data.calls,
-          activeConversationId: preferred,
-          chatDrawerOpen: isNewEmpty ? Boolean(preferred) : session.chatDrawerOpen,
+          activeConversationId: stillValidActive,
+          chatDrawerOpen: Boolean(stillValidActive),
           bootstrapped: true,
           bootstrapping: false,
         });
@@ -1224,8 +1253,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
         connectSocket(data.me.id);
         void get().loadStickers();
 
-        if (preferred) {
-          await get().selectConversation(preferred);
+        if (stillValidActive) {
+          await get().selectConversation(stillValidActive);
         }
       } catch (err) {
         set({ bootstrapping: false });

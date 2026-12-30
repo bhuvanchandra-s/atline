@@ -113,6 +113,28 @@ export const userStickers = pgTable(
   (t) => [index('user_stickers_user_idx').on(t.userId, t.createdAt)],
 );
 
+// 1d. User Follows (Follow/Unfollow & Mutuals graph; cascades cleanly on delete)
+export const userFollows = pgTable(
+  'user_follows',
+  {
+    id: serial('id').primaryKey(),
+    followerId: text('follower_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    followingId: text('following_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('user_follows_unique_idx').on(t.followerId, t.followingId),
+    index('user_follows_following_idx').on(t.followingId),
+    index('user_follows_follower_idx').on(t.followerId),
+  ],
+);
+
 
 // 2. Workspaces
 export const workspaces = pgTable('workspaces', {

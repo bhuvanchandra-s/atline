@@ -32,6 +32,7 @@ import { useChatStore } from '../store/useChatStore.ts';
 import { getWallpaperClass, usePreferencesStore } from '../store/usePreferencesStore.ts';
 import type { ChatReadReceiptMode, MessageDTO } from '../shared/types.ts';
 import {
+  BUBBLE_THEMES,
   QUICK_EMOJIS,
   formatDateDivider,
   formatDuration,
@@ -45,6 +46,7 @@ import { Avatar } from './Avatar.tsx';
 import { TickIcon } from './TickIcon.tsx';
 import { PollCard } from './PollCard.tsx';
 import { StickerEmojiPicker } from './StickerEmojiPicker.tsx';
+import { ChatSettingsPanel } from './ChatSettingsPanel.tsx';
 import { isSafeHttpUrl } from '../shared/types.ts';
 
 function renderSafeMessageText(text: string, blueBubble: boolean) {
@@ -214,6 +216,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
   const setViewingProfileUserId = useChatStore((s) => s.setViewingProfileUserId);
 
   const wallpaperId = usePreferencesStore((s) => s.wallpaperId);
+  const chatWallpapers = usePreferencesStore((s) => s.chatWallpapers);
   const fontSize = usePreferencesStore((s) => s.fontSize);
   const enterToSend = usePreferencesStore((s) => s.enterToSend);
   const spellCheck = usePreferencesStore((s) => s.spellCheck);
@@ -224,6 +227,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
   const [emojiMenuFor, setEmojiMenuFor] = useState<string | null>(null);
   const [composerEmojiOpen, setComposerEmojiOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
 
   const [recording, setRecording] = useState(false);
   const [recordSec, setRecordSec] = useState(0);
@@ -281,8 +285,14 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
   }, []);
 
   useEffect(() => {
+    setChatSettingsOpen(false);
+    setComposerEmojiOpen(false);
+    setMenuOpen(false);
+  }, [activeConversationId]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [activeConversationId, page?.items.length]);
+  }, [activeConversationId, page?.items.length, typingUsers.length]);
 
   const handleSend = async () => {
     if (!conv) return;
@@ -434,19 +444,38 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
           docked ? 'hidden lg:flex w-[380px] xl:w-[410px] border-l border-[#EDEDED]' : 'flex-1 flex'
         } bg-white items-center justify-center p-8`}
       >
-        <p className="text-[13px] text-[#9CA3AF]">Select a message or @handle to chat</p>
+        <div className="text-center max-w-xs space-y-2.5">
+          <div className="h-11 w-11 rounded-full bg-[#F5F5F5] text-[#6B7280] flex items-center justify-center mx-auto">
+            <EyeOff className="h-5 w-5" />
+          </div>
+          <h2 className="font-display font-semibold text-[15px] text-[#111111]">
+            No conversation open
+          </h2>
+          <p className="text-[12.5px] text-[#6B7280] leading-relaxed">
+            Chats stay closed on startup for your privacy. Pick a conversation from the sidebar or search an @handle to start chatting.
+          </p>
+        </div>
       </section>
     );
   }
 
+  const activeTheme = BUBBLE_THEMES[conv.themeColor] ?? BUBBLE_THEMES.emerald;
+  const convWallpaper = chatWallpapers[conv.id];
+  const effectiveWallpaperId = convWallpaper?.presetId ?? wallpaperId;
+  const customWallpaperUrl = convWallpaper?.customImageUrl ?? null;
+  const customWallpaperOpacity = convWallpaper?.opacity ?? 0.35;
+
   return (
-    <section
+    <div
       className={`${
         docked
-          ? 'hidden lg:flex w-[385px] xl:w-[420px] shrink-0 border-l border-[#EDEDED]'
+          ? chatSettingsOpen
+            ? 'hidden lg:flex w-[700px] xl:w-[760px] shrink-0 border-l border-[#EDEDED]'
+            : 'hidden lg:flex w-[385px] xl:w-[420px] shrink-0 border-l border-[#EDEDED]'
           : 'flex-1 min-w-0 flex'
-      } bg-white flex-col h-full relative`}
+      } h-full relative overflow-hidden bg-white transition-[width] duration-200`}
     >
+    <section className="flex-1 min-w-0 flex bg-white flex-col h-full relative transition-transform duration-200">
       {/* Clean CHATTRI Header */}
       <header className="h-[58px] shrink-0 px-4 border-b border-[#EDEDED] flex items-center justify-between gap-2 relative z-20">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -461,12 +490,14 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
           )}
           <button
             type="button"
-            onClick={() => {
-              if (peerParticipant) setViewingProfileUserId(peerParticipant.userId);
-            }}
-            title={peerParticipant ? `View @${peerHandle}'s profile` : conv.name}
-            className={`flex items-center gap-2.5 min-w-0 text-left rounded-xl pr-2 py-0.5 transition-colors ${
-              peerParticipant ? 'hover:bg-[#F5F5F5] cursor-pointer' : 'cursor-default'
+            onClick={() => setChatSettingsOpen((v) => !v)}
+            title={
+              chatSettingsOpen
+                ? 'Close chat settings'
+                : 'Open chat settings & profile'
+            }
+            className={`flex items-center gap-2.5 min-w-0 text-left rounded-xl pr-2.5 py-0.5 transition-colors cursor-pointer ${
+              chatSettingsOpen ? 'bg-[#F3F4F6]' : 'hover:bg-[#F5F5F5]'
             }`}
           >
             <Avatar
@@ -494,7 +525,7 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
               </div>
               <div className="text-[11px] text-[#9CA3AF] font-mono truncate">
                 @{peerHandle}
-                {peerParticipant ? ' · View profile' : ''}
+                {chatSettingsOpen ? ' · Settings open' : ' · Chat info'}
               </div>
             </div>
           </button>
@@ -610,9 +641,23 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
         </div>
       </header>
 
-      {/* Message Stream (CHATTRI + Formly pill style) */}
-      <div className={`flex-1 overflow-y-auto thin-scroll ${getWallpaperClass(wallpaperId)}`}>
-        <div className={`${docked ? 'px-4 py-4' : 'max-w-3xl mx-auto px-6 py-5'}`}>
+      {/* Message Stream with per-chat preset or imported gallery wallpaper */}
+      <div
+        className={`relative flex-1 min-h-0 flex flex-col overflow-hidden ${
+          customWallpaperUrl ? 'bg-white' : getWallpaperClass(effectiveWallpaperId)
+        }`}
+      >
+        {customWallpaperUrl && (
+          <img
+            src={customWallpaperUrl}
+            alt=""
+            aria-hidden="true"
+            className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover z-0"
+            style={{ opacity: customWallpaperOpacity }}
+          />
+        )}
+        <div className="flex-1 overflow-y-auto thin-scroll relative z-10">
+          <div className={`${docked ? 'px-4 py-4' : 'max-w-3xl mx-auto px-6 py-5'}`}>
           {page?.hasMore && (
             <div className="flex justify-center pb-3">
               <button
@@ -791,12 +836,14 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
                         <div
                           className={`rounded-2xl px-3.5 py-2.5 ${
                             msg.deletedAt
-                              ? 'bg-[#F9FAFB] text-[#9CA3AF] italic border border-dashed border-[#E5E7EB]'
+                              ? 'bg-[#F9FAFB]/95 text-[#9CA3AF] italic border border-dashed border-[#E5E7EB]'
                               : useBlueBubble
                                 ? 'bg-[#3B82F6] text-white'
                                 : isMine
-                                  ? 'bg-[#FFFFFF] text-[#111111] border border-[#E5E7EB]'
-                                  : 'bg-[#F3F4F6] text-[#111111]'
+                                  ? `${activeTheme.bubbleBg} text-white shadow-xs`
+                                  : customWallpaperUrl
+                                    ? 'bg-white/90 backdrop-blur-sm text-[#111111] border border-black/5 shadow-xs'
+                                    : 'bg-[#F3F4F6] text-[#111111]'
                           }`}
                         >
                           {!msg.deletedAt && !isMine && (
@@ -958,20 +1005,54 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
           </div>
 
           {typingUsers.length > 0 && (
-            <div className="flex items-center gap-1.5 text-[11.5px] text-[#6B7280] pl-8 pt-2">
-              <span className="font-medium text-[#111111]">
-                {typingUsers.map((u) => u.displayName.split(' ')[0]).join(', ')}
-              </span>
-              <span>typing</span>
-              <span className="inline-flex gap-0.5">
-                <span className="h-1 w-1 rounded-full bg-[#9CA3AF] typing-dot" />
-                <span className="h-1 w-1 rounded-full bg-[#9CA3AF] typing-dot" />
-                <span className="h-1 w-1 rounded-full bg-[#9CA3AF] typing-dot" />
-              </span>
+            <div
+              className="flex items-end gap-2 pt-3 animate-msg-reveal"
+              aria-live="polite"
+              aria-label={`${typingUsers.map((u) => u.displayName.split(' ')[0]).join(', ')} is typing`}
+            >
+              <Avatar
+                name={typingUsers[0].displayName}
+                color={
+                  conv.participants.find((p) => p.userId === typingUsers[0].userId)?.avatarColor ??
+                  conv.avatarColor
+                }
+                src={
+                  conv.participants.find((p) => p.userId === typingUsers[0].userId)?.avatarUrl ??
+                  null
+                }
+                userId={typingUsers[0].userId}
+                size="xs"
+              />
+              <div
+                className={`inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl rounded-bl-md border ${
+                  customWallpaperUrl
+                    ? 'bg-white/92 backdrop-blur-md border-black/10 shadow-xs'
+                    : `${activeTheme.softBg} ${activeTheme.border}`
+                }`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full typing-dot"
+                  style={{ backgroundColor: activeTheme.swatch }}
+                />
+                <span
+                  className="h-2 w-2 rounded-full typing-dot"
+                  style={{ backgroundColor: activeTheme.swatch }}
+                />
+                <span
+                  className="h-2 w-2 rounded-full typing-dot"
+                  style={{ backgroundColor: activeTheme.swatch }}
+                />
+              </div>
+              {typingUsers.length > 1 && (
+                <span className="text-[11px] text-[#6B7280] pb-1">
+                  {typingUsers.map((u) => u.displayName.split(' ')[0]).join(', ')}
+                </span>
+              )}
             </div>
           )}
 
           <div ref={bottomRef} />
+          </div>
         </div>
       </div>
 
@@ -1117,5 +1198,21 @@ export function ChatPane({ docked = false }: ChatPaneProps) {
         </div>
       </footer>
     </section>
+
+    {chatSettingsOpen && (
+      <ChatSettingsPanel
+        conv={conv}
+        peerParticipant={peerParticipant}
+        peerHandle={peerHandle}
+        isBusinessConv={isBusinessConv}
+        onClose={() => setChatSettingsOpen(false)}
+        onOpenFullProfile={() => {
+          if (peerParticipant) {
+            setViewingProfileUserId(peerParticipant.userId);
+          }
+        }}
+      />
+    )}
+    </div>
   );
 }

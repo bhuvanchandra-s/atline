@@ -26,6 +26,12 @@ export interface UserProfileExtra {
   phoneNumber?: string;
 }
 
+export interface ChatWallpaperOverride {
+  presetId?: WallpaperId;
+  customImageUrl?: string | null;
+  opacity?: number; // 0.2 .. 1
+}
+
 export interface PreferencesState {
   // Chats & Wallpaper
   wallpaperId: WallpaperId;
@@ -87,12 +93,19 @@ export interface PreferencesState {
   // Per-user profile extras (photo, bio, gender)
   userProfiles: Record<string, UserProfileExtra>;
 
+  // Per-conversation wallpaper overrides (preset or gallery image)
+  chatWallpapers: Record<string, ChatWallpaperOverride>;
+
   updatePref: <K extends keyof PreferencesData>(key: K, value: PreferencesData[K]) => void;
   setUserProfileExtra: (userId: string, patch: Partial<UserProfileExtra>) => void;
+  setChatWallpaper: (conversationId: string, patch: ChatWallpaperOverride | null) => void;
   resetPreferences: () => void;
 }
 
-type PreferencesData = Omit<PreferencesState, 'updatePref' | 'setUserProfileExtra' | 'resetPreferences'>;
+type PreferencesData = Omit<
+  PreferencesState,
+  'updatePref' | 'setUserProfileExtra' | 'setChatWallpaper' | 'resetPreferences'
+>;
 
 const STORAGE_KEY = 'nexuschat.preferences.v2';
 
@@ -149,6 +162,7 @@ export const DEFAULT_PREFERENCES: PreferencesData = {
   screenReaderAlerts: true,
 
   userProfiles: {},
+  chatWallpapers: {},
 };
 
 function loadSavedPreferences(): PreferencesData {
@@ -177,7 +191,13 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
 
   updatePref: (key, value) => {
     set({ [key]: value } as Partial<PreferencesState>);
-    const { updatePref: _u, setUserProfileExtra: _s, resetPreferences: _r, ...rest } = get();
+    const {
+      updatePref: _u,
+      setUserProfileExtra: _s,
+      setChatWallpaper: _cw,
+      resetPreferences: _r,
+      ...rest
+    } = get();
     savePreferences({ ...rest, [key]: value });
   },
 
@@ -189,13 +209,39 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
       [userId]: { ...(prevProfiles[userId] ?? {}), ...patch },
     };
     set({ userProfiles: nextProfiles });
-    const { updatePref: _u, setUserProfileExtra: _s, resetPreferences: _r, ...rest } = get();
+    const {
+      updatePref: _u,
+      setUserProfileExtra: _s,
+      setChatWallpaper: _cw,
+      resetPreferences: _r,
+      ...rest
+    } = get();
     savePreferences({ ...rest, userProfiles: nextProfiles });
+  },
+
+  setChatWallpaper: (conversationId, patch) => {
+    if (!conversationId) return;
+    const prev = get().chatWallpapers;
+    const next: Record<string, ChatWallpaperOverride> = { ...prev };
+    if (patch === null) {
+      delete next[conversationId];
+    } else {
+      next[conversationId] = { ...(prev[conversationId] ?? {}), ...patch };
+    }
+    set({ chatWallpapers: next });
+    const {
+      updatePref: _u,
+      setUserProfileExtra: _s,
+      setChatWallpaper: _cw,
+      resetPreferences: _r,
+      ...rest
+    } = get();
+    savePreferences({ ...rest, chatWallpapers: next });
   },
 
   resetPreferences: () => {
     const keepProfiles = get().userProfiles;
-    const next = { ...DEFAULT_PREFERENCES, userProfiles: keepProfiles };
+    const next = { ...DEFAULT_PREFERENCES, userProfiles: keepProfiles, chatWallpapers: {} };
     set(next);
     savePreferences(next);
   },
@@ -232,6 +278,41 @@ export async function resizeImageToAvatarDataUrl(file: File): Promise<string> {
     const sy = (img.height - srcSize) / 2;
     ctx.drawImage(img, sx, sy, srcSize, srcSize, 0, 0, size, size);
     return canvas.toDataURL('image/jpeg', 0.82);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/**
+ * Safely validates and resizes an imported gallery image for use as a chat wallpaper
+ * so it looks crisp while fitting cleanly in client storage.
+ */
+export async function resizeImageToWallpaperDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please select an image file (PNG, JPG, WebP).');
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('Wallpaper image must be smaller than 8 MB.');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image.'));
+      el.src = objectUrl;
+    });
+    const maxDim = 1080;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas is unavailable in this browser.');
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', 0.72);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

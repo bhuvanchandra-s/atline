@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, gt, ilike, ne, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { authSessions, folders, profiles, userPresence, userStickers } from '../db/schema.ts';
+import { authSessions, folders, profiles, userFollows, userPresence, userStickers } from '../db/schema.ts';
 import { SEED_FOLDER_DEFS } from '../db/seed.ts';
-import type { ProfileDTO, PublicUserSearchDTO, StickerDTO } from '../shared/types.ts';
+import type { MutualUserPreviewDTO, ProfileDTO, PublicProfileFullDTO, PublicUserSearchDTO, StickerDTO } from '../shared/types.ts';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -45,6 +45,17 @@ export async function ensureAuthSchema(): Promise<void> {
       )
     `);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS user_stickers_user_idx ON user_stickers (user_id, created_at)`);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS user_follows (
+        id serial PRIMARY KEY,
+        follower_id text NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        following_id text NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS user_follows_unique_idx ON user_follows (follower_id, following_id)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_follows_following_idx ON user_follows (following_id)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_follows_follower_idx ON user_follows (follower_id)`);
 
     // Tag seeded demo accounts clearly & assign stable handles if missing
     const seedHandles: Array<[string, string]> = [
@@ -910,13 +921,15 @@ export async function checkHandleAvailability(
 }
 
 /**
- * Returns a public profile view for the Instagram-style Profile Page modal.
- * NEVER leaks private email or raw phone number for another user.
+ * Returns a privacy-safe Instagram-style public profile view.
+ * NEVER leaks private email, raw phone number, exact signup timestamp,
+ * password hashes, or other users' private metadata.
  */
 export async function getPublicProfileById(
   targetUserId: string,
   onlineIds: Set<string>,
-): Promise<PublicUserSearchDTO & { roleTitle: string; lastSeen: string | null } | null> {
+  viewerUserId?: string | null,
+): Promise<PublicProfileFullDTO | null> {
   await ensureAuthSchema();
   const [r] = await db
     .select({
@@ -930,6 +943,8 @@ export async function getPublicProfileById(
       website: profiles.website,
       avatarUrl: profiles.avatarUrl,
       avatarColor: profiles.avatarColor,
+      createdAt: profiles.createdAt,
+      defaultReadReceiptMode: profiles.defaultReadReceiptMode,
       status: userPresence.status,
       lastSeen: userPresence.lastSeen,
     })
@@ -938,7 +953,78 @@ export async function getPublicProfileById(
     .where(eq(profiles.id, targetUserId))
     .limit(1);
   if (!r) return null;
+
   const h = r.handle || normalizeHandle(r.displayName) || 'member';
+  const joinedLabel = r.createdAt
+    ? r.createdAt.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+    : 'Recently';
+
+  // Aggregate follow counts
+  const [followersAgg] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(userFollows)
+    .where(eq(userFollows.followingId, targetUserId));
+  const [followingAgg] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(userFollows)
+    .where(eq(userFollows.followerId, targetUserId));
+
+  let isFollowing = false;
+  let followsYou = false;
+  let mutualsCount = 0;
+  let mutuals: MutualUserPreviewDTO[] = [];
+
+  if (viewerUserId && viewerUserId !== targetUserId) {
+    const [relOut] = await db
+      .select({ id: userFollows.id })
+      .from(userFollows)
+      .where(and(eq(userFollows.followerId, viewerUserId), eq(userFollows.followingId, targetUserId)))
+      .limit(1);
+    isFollowing = Boolean(relOut);
+
+    const [relIn] = await db
+      .select({ id: userFollows.id })
+      .from(userFollows)
+      .where(and(eq(userFollows.followerId, targetUserId), eq(userFollows.followingId, viewerUserId)))
+      .limit(1);
+    followsYou = Boolean(relIn);
+
+    // Mutuals: users the viewer follows who also follow the target
+    const mutualResult = await db.execute<{
+      id: string;
+      handle: string | null;
+      display_name: string;
+      avatar_url: string | null;
+      avatar_color: string;
+      account_type: string;
+    }>(sql`
+      SELECT p.id, p.handle, p.display_name, p.avatar_url, p.avatar_color, p.account_type
+      FROM user_follows f1
+      INNER JOIN user_follows f2 ON f1.following_id = f2.follower_id
+      INNER JOIN profiles p ON p.id = f1.following_id
+      WHERE f1.follower_id = ${viewerUserId}
+        AND f2.following_id = ${targetUserId}
+        AND p.id <> ${viewerUserId}
+        AND p.id <> ${targetUserId}
+      ORDER BY p.display_name ASC
+      LIMIT 12
+    `);
+    const rowsList = mutualResult.rows ?? [];
+    mutualsCount = rowsList.length;
+    mutuals = rowsList.slice(0, 6).map((m) => ({
+      id: m.id,
+      handle: m.handle || normalizeHandle(m.display_name) || 'member',
+      displayName: m.display_name,
+      avatarUrl: m.avatar_url,
+      avatarColor: m.avatar_color,
+      accountType: m.account_type === 'business' ? 'business' : 'personal',
+    }));
+  }
+
+  // Respect user's global privacy setting when deciding whether to expose live status/lastSeen
+  const revealActivity =
+    viewerUserId === targetUserId || r.defaultReadReceiptMode === 'ON';
+
   return {
     id: r.id,
     handle: h,
@@ -950,9 +1036,37 @@ export async function getPublicProfileById(
     website: r.website ?? '',
     avatarUrl: r.avatarUrl,
     avatarColor: r.avatarColor,
-    status: onlineIds.has(r.id) ? 'online' : (r.status ?? 'offline'),
-    lastSeen: r.lastSeen ? r.lastSeen.toISOString() : null,
+    status: revealActivity
+      ? onlineIds.has(r.id)
+        ? 'online'
+        : (r.status ?? 'offline')
+      : 'offline',
+    lastSeen: revealActivity && r.lastSeen ? r.lastSeen.toISOString() : null,
+    joinedLabel,
+    followersCount: Number(followersAgg?.count ?? 0),
+    followingCount: Number(followingAgg?.count ?? 0),
+    mutualsCount,
+    isFollowing,
+    followsYou,
+    mutuals,
   };
 }
+
+export async function followUser(followerId: string, followingId: string): Promise<void> {
+  await ensureAuthSchema();
+  if (followerId === followingId) return;
+  await db
+    .insert(userFollows)
+    .values({ followerId, followingId })
+    .onConflictDoNothing();
+}
+
+export async function unfollowUser(followerId: string, followingId: string): Promise<void> {
+  await ensureAuthSchema();
+  await db
+    .delete(userFollows)
+    .where(and(eq(userFollows.followerId, followerId), eq(userFollows.followingId, followingId)));
+}
+
 
 

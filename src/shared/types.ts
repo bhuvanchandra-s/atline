@@ -49,6 +49,27 @@ export interface PublicUserSearchDTO {
   matchedBy?: 'handle' | 'name' | 'email' | 'phone';
 }
 
+export interface MutualUserPreviewDTO {
+  id: string;
+  handle: string;
+  displayName: string;
+  avatarUrl: string | null;
+  avatarColor: string;
+  accountType: 'personal' | 'business';
+}
+
+export interface PublicProfileFullDTO extends PublicUserSearchDTO {
+  roleTitle: string;
+  lastSeen: string | null;
+  joinedLabel: string; // e.g. "December 2026" — preserves exact signup metadata privacy
+  followersCount: number;
+  followingCount: number;
+  mutualsCount: number;
+  isFollowing: boolean;
+  followsYou: boolean;
+  mutuals: MutualUserPreviewDTO[];
+}
+
 export interface StickerDTO {
   id: string;
   userId: string;
